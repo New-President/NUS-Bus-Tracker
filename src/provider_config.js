@@ -1,5 +1,5 @@
-export function getProviderConfig(env = process.env, fallbackArg = false, legacyFallback = false) {
-  const publicFallback = typeof fallbackArg === 'boolean' && legacyFallback ? legacyFallback : Boolean(fallbackArg);
+export function getProviderConfig(env = process.env, fallbackArg = false) {
+  const publicFallback = Boolean(fallbackArg);
   const mode = env.BUS_PROVIDER?.trim() || 'auto';
   if (!['auto', 'univus', 'community', 'connectx'].includes(mode)) {
     throw new Error('BUS_PROVIDER must be auto, univus, community, or connectx.');

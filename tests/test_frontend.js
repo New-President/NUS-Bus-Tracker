@@ -231,7 +231,9 @@ function dashboard() {
     computeStopBottlenecksAndCorridors, detectLectureSurgeWindows, isCurrentTimeInRange,
     extractDwellSessionsFromSnapshots,
     renderOptimizerView, renderTransitInsights,
-    getStoredThemePreference, resolveTheme, getChartThemeColors, applyTheme, toggleTheme, setupThemeControls
+    getStoredThemePreference, resolveTheme, getChartThemeColors, applyTheme, toggleTheme, setupThemeControls,
+    NUS_ROUTE_PATHS, ensureHistoryIndexed, findBusByPlate, applyHistoryPayload, ensureLeafletLoaded, ensureLeafletStyles, refreshAllData,
+    decodeCompactV2Runs, normalizeBootPayload, applyLivePayload, saveStopCrowdStorage, loadStopCrowdStorage, checkAutoRefresh, probeLiveAndRefreshIfAdvanced
   };`, sandbox, { filename: 'public/app.js' });
   return {
     ...sandbox.dashboard, sandbox, markers, polylines, layerGroups,
@@ -1048,8 +1050,9 @@ test('dashboard DOM, navigation, labels, and browser script stay consistent', ()
   for (const match of html.matchAll(/<label\b[^>]*\bfor=["']([^"']+)["']/g)) {
     assert.ok(ids.includes(match[1]), `Label refers to missing input: ${match[1]}`);
   }
-  assert.ok(/leaflet[^"']*\.css/.test(html), 'The map stylesheet is loaded');
-  assert.ok(/leaflet[^"']*\.js/.test(html), 'The map script is loaded');
+  assert.ok(!/leaflet[^"']*\.css/.test(html), 'The map stylesheet is lazy-loaded rather than embedded in initial HTML');
+  assert.ok(/leaflet[^"']*\.css/.test(app), 'The map stylesheet loader is wired in app.js');
+  assert.ok(/leaflet[^"']*\.js/.test(app), 'The map script loader is wired in app.js');
   assert.ok(/_vercel\/insights\/script\.js/.test(html), 'Vercel Analytics script is loaded');
   assert.ok(/_vercel\/speed-insights\/script\.js/.test(html), 'Vercel Speed Insights script is loaded');
   assert.doesNotThrow(() => new vm.Script(app, { filename: 'public/app.js' }), 'Browser script parses');
@@ -2289,4 +2292,412 @@ test('renderCountdown holds Update due until newer data timestamp arrives', () =
   ui.STATE.waitingForNewData = false;
   ui.renderCountdown();
   assert.equal(ui.element('pollerCountdown').textContent, 'Next update in 1m 00s');
+});
+
+test('NUS_ROUTE_PATHS Polyline5 lazy decoding covers all 8 routes in Singapore bounds and caches decoded array', () => {
+  const ui = dashboard();
+  const expectedRoutes = ['A1', 'A2', 'D1', 'D2', 'K', 'R1', 'R2', 'E'];
+  assert.deepEqual(Object.keys(ui.NUS_ROUTE_PATHS).sort(), expectedRoutes.sort());
+  for (const code of expectedRoutes) {
+    const coords1 = ui.NUS_ROUTE_PATHS[code];
+    const coords2 = ui.NUS_ROUTE_PATHS[code];
+    assert.ok(Array.isArray(coords1) && coords1.length > 20, `Expected polyline coords for ${code}`);
+    assert.strictEqual(coords1, coords2, `Expected lazy getter to cache array for ${code}`);
+    for (const [lat, lng] of coords1) {
+      assert.ok(lat > 1.28 && lat < 1.32, `Unexpected latitude ${lat} on ${code}`);
+      assert.ok(lng > 103.75 && lng < 103.80, `Unexpected longitude ${lng} on ${code}`);
+    }
+  }
+});
+
+test('fast formatTime and formatLocalDate match Intl Asia/Singapore formatting across all 12 months', () => {
+  const ui = dashboard();
+  const intlTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Singapore', hour: '2-digit', minute: '2-digit', hour12: false
+  });
+  const intlWithDate = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Singapore', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+  });
+  const intlDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+
+  // Check every month on UTC midnight & UTC 16:05 (SGT 00:05 next day) including Sept
+  for (let month = 0; month < 12; month++) {
+    for (const ts of [
+      Date.UTC(2026, month, 11, 15, 50), // 23:50 SGT
+      Date.UTC(2026, month, 11, 16, 5)   // 00:05 SGT next day
+    ]) {
+      assert.equal(ui.formatTime(ts, false), intlTime.format(ts));
+      assert.equal(ui.formatTime(ts, true), intlWithDate.format(ts));
+      assert.equal(ui.formatLocalDate(new Date(ts)), intlDate.format(new Date(ts)));
+    }
+  }
+});
+
+test('compact history payload expands accurately and drives getVehicleDutySummary via vehicleDutyByDate', () => {
+  const ui = dashboard();
+  const ts1 = Date.parse('2026-09-11T08:00:00+08:00');
+  const ts2 = Date.parse('2026-09-11T08:05:00+08:00');
+  ui.STATE.timeMode = 'date';
+  ui.STATE.selectedDate = '2026-09-11';
+  ui.STATE.activeRoutes = new Set(['CAMPUS_AVG', 'A1']);
+  ui.applyHistoryPayload({
+    compact: true,
+    queryRange: { start: ts1, end: ts2 + 60000, effectiveEnd: ts2 + 60000 },
+    campus: [[ts1, 20.5, 25], [ts2, 32.0, 40]],
+    routeBuckets: { A1: [[ts1, 20.5, 25], [ts2, 32.0, 40]] },
+    vehicleDutyByDate: { PD100A: { '2026-09-11': 500 } }
+  });
+
+  assert.equal(ui.STATE.history24h.campusData.length, 2);
+  assert.equal(ui.STATE.history24h.campusData[1].avg_occupancy_pct, 40);
+  assert.equal(ui.STATE.routeDataByCode.get('A1').length, 2);
+
+  ui.renderTimelineChart();
+  const duty = ui.getVehicleDutySummary('PD100A', '2026-09-11');
+  assert.equal(duty.activeMinutes, 500);
+  assert.equal(duty.activeHoursLabel, '8h 20m');
+  assert.equal(duty.profile, 'Full-Day Workhorse');
+});
+
+test('ensureLeafletLoaded removes failed script element before retrying load', async () => {
+  const ui = dashboard();
+  ui.sandbox.L = undefined;
+  const scripts = [];
+  let attempts = 0;
+  ui.sandbox.document.querySelector = selector => {
+    if (selector === 'script[data-leaflet-loader="1"]') return scripts[scripts.length - 1] || null;
+    return null;
+  };
+  ui.sandbox.document.createElement = () => ({
+    dataset: {},
+    remove() {
+      const idx = scripts.indexOf(this);
+      if (idx !== -1) scripts.splice(idx, 1);
+    },
+    addEventListener() {}
+  });
+  ui.sandbox.document.head = {
+    appendChild(el) {
+      scripts.push(el);
+      attempts++;
+      queueMicrotask(() => {
+        if (attempts === 1) {
+          el.onerror();
+        } else {
+          ui.sandbox.L = { marker: () => ({}) };
+          el.onload();
+        }
+      });
+    }
+  };
+
+  const first = await ui.ensureLeafletLoaded();
+  assert.equal(first, null);
+  assert.equal(scripts.length, 0, 'Failed Leaflet script element must be removed from DOM');
+
+  const second = await ui.ensureLeafletLoaded();
+  assert.ok(second, 'Retry should inject a fresh script element and resolve Leaflet');
+});
+
+test('refreshAllData does not overwrite user-selected date with slower rolling bootstrap history', async () => {
+  const ui = dashboard();
+  const sep1Ts = Date.parse('2026-09-01T10:00:00+08:00');
+  const sep10Ts = Date.parse('2026-09-10T10:00:00+08:00');
+  let resolveBoot;
+  ui.sandbox.window.__bootPromise = new Promise(r => { resolveBoot = r; });
+
+  const refreshPromise = ui.refreshAllData();
+
+  // User switches to specific date before /api/bootstrap finishes
+  ui.STATE.timeMode = 'date';
+  ui.STATE.selectedDate = '2026-09-01';
+  ui.STATE.historyRequest++;
+  ui.STATE.history24h = {
+    mode: 'date',
+    selectedDate: '2026-09-01',
+    queryRange: { start: sep1Ts - 3600000, end: sep1Ts + 3600000 },
+    routeData: [{ route_code: 'A1', bucket_ts: sep1Ts, avg_ridership: 12, avg_occupancy_pct: 15 }],
+    campusData: [{ bucket_ts: sep1Ts, avg_ridership: 12, avg_occupancy_pct: 15 }]
+  };
+
+  resolveBoot({
+    status: { routes: { A1: {} }, availableDates: ['2026-09-10', '2026-09-01'] },
+    live: { buses: [], allFleet: [] },
+    history: {
+      compact: true,
+      mode: 'rolling',
+      selectedDate: null,
+      queryRange: { start: sep10Ts - 3600000, end: sep10Ts },
+      campus: [[sep10Ts, 50, 75]],
+      routeBuckets: { A1: [[sep10Ts, 50, 75]] },
+      vehicleDutyByDate: {}
+    },
+    analytics: { hourlyData: [], campusHourly: [] }
+  });
+
+  await refreshPromise;
+  assert.equal(ui.STATE.timeMode, 'date');
+  assert.equal(ui.STATE.selectedDate, '2026-09-01');
+  assert.equal(ui.STATE.history24h.selectedDate, '2026-09-01');
+  assert.equal(ui.STATE.history24h.campusData[0].bucket_ts, sep1Ts);
+});
+
+test('styles.css scopes canvas sizing rules to .chart-wrapper so Leaflet canvas overlays are not collapsed', () => {
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.chart-wrapper\s+canvas\s*\{/);
+  assert.doesNotMatch(css, /(?:^|[\r\n])\s*canvas\s*\{[^}]*width\s*:\s*100%\s*!important/);
+});
+
+test('compact=2 run encoding and deduplicated bootstrap hydrate routeData, campusData, and liveBuses cleanly', () => {
+  const ui = dashboard();
+  const t0 = Date.parse('2026-09-10T01:00:00Z');
+  const rawBoot = {
+    status: {
+      routes: { A1: { label: 'A1' }, D1: { label: 'D1' } },
+      availableDates: ['2026-09-10', '2026-09-09']
+    },
+    live: {
+      lastPolledAt: new Date(t0 + 60000).toISOString(),
+      allFleet: [
+        { vehplate: 'PD801A', route_code: 'A1', status: 'active', timestamp: t0 + 60000, ridership: 32, capacity: 80, occupancy: 0.4, lat: 1.295, lng: 103.772 },
+        { vehplate: 'PD802B', route_code: 'D1', status: 'inactive', timestamp: t0 - 300000, ridership: 0, capacity: 80, occupancy: 0 }
+      ]
+    },
+    history: {
+      compact: 2,
+      mode: 'rolling',
+      selectedDate: null,
+      baseTs: t0,
+      campus: [[0, [320, 360], [400, 450]], [5, [null, 200], [null, 250]]],
+      routeBuckets: {
+        A1: [[0, [320], [400]], [6, [200], [250]]]
+      },
+      vehicleDutyByDate: { PD801A: { '2026-09-10': 14 } }
+    },
+    analytics: { hourlyData: [], campusHourly: [] }
+  };
+
+  const norm = ui.normalizeBootPayload(rawBoot);
+  assert.deepEqual(norm.live.routes, rawBoot.status.routes);
+  assert.deepEqual(norm.history.routes, rawBoot.status.routes);
+  assert.deepEqual(norm.history.availableDates, ['2026-09-10', '2026-09-09']);
+
+  ui.applyLivePayload(norm.live);
+  assert.equal(ui.STATE.liveBuses.length, 1, 'Derives liveBuses strictly from active fleet members when buses omitted');
+  assert.equal(ui.STATE.liveBuses[0].vehplate, 'PD801A');
+  assert.equal(ui.STATE.allFleet[0].last_seen_at, t0 + 60000);
+
+  ui.applyHistoryPayload(norm.history);
+  ui.ensureHistoryIndexed();
+  assert.equal(ui.STATE.history24h.campusData.length, 4);
+  assert.equal(ui.STATE.history24h.campusData[0].bucket_ts, t0);
+  assert.equal(ui.STATE.history24h.campusData[0].avg_ridership, 32);
+  assert.equal(ui.STATE.history24h.campusData[2].avg_ridership, null);
+  assert.equal(ui.STATE.history24h.campusData[3].bucket_ts, t0 + 6 * 60000);
+  assert.equal(ui.STATE.history24h.campusData[3].avg_occupancy_pct, 25);
+  assert.equal(ui.STATE.routeDataByCode.get('A1').length, 2);
+  assert.equal(ui.getVehicleDutySummary('PD801A', '2026-09-10').activeMinutes, 14);
+});
+
+test('O(n) smoothSeries matches naive triangular weighted window reference across gaps and edges', () => {
+  const ui = dashboard();
+  const naiveSmooth = (values, { maxGapMinutes = 30, bucketMs = 60000, windowRadiusMinutes = null } = {}) => {
+    const n = values.length;
+    const maxGapBuckets = Math.max(1, Math.round(maxGapMinutes * 60 * 1000 / bucketMs));
+    const bridged = values.map(v => (v !== null && typeof v === 'number') ? v : Number.NaN);
+    let lastValidIdx = -1;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isNaN(bridged[i])) {
+        if (lastValidIdx !== -1 && (i - lastValidIdx) > 1 && (i - lastValidIdx) <= maxGapBuckets) {
+          const startVal = bridged[lastValidIdx];
+          const stepVal = (bridged[i] - startVal) / (i - lastValidIdx);
+          for (let k = lastValidIdx + 1; k < i; k++) {
+            bridged[k] = Math.round((startVal + stepVal * (k - lastValidIdx)) * 10) / 10;
+          }
+        }
+        lastValidIdx = i;
+      }
+    }
+    const radiusMin = windowRadiusMinutes !== null && windowRadiusMinutes !== undefined ? windowRadiusMinutes : maxGapMinutes / 2;
+    const halfWindow = Math.max(1, Math.round(radiusMin * 60 * 1000 / bucketMs));
+    const denom = halfWindow + 1;
+    return bridged.map((val, idx) => {
+      if (Number.isNaN(val)) return null;
+      let sum = 0;
+      let weight = 0;
+      for (let k = -halfWindow; k <= halfWindow; k++) {
+        const pos = idx + k;
+        if (pos < 0 || pos >= n) continue;
+        const s = bridged[pos];
+        if (Number.isNaN(s)) continue;
+        const w = 1 - Math.abs(k) / denom;
+        sum += s * w;
+        weight += w;
+      }
+      return weight > 0 ? Math.round((sum / weight) * 10) / 10 : val;
+    });
+  };
+
+  const series = [];
+  for (let i = 0; i < 95; i++) {
+    if (i === 7 || (i >= 20 && i <= 23) || (i >= 45 && i <= 80)) series.push(null);
+    else if (i === 35) series.push(Number.NaN);
+    else series.push(((i * 17) % 97) + 0.13);
+  }
+
+  for (const radiusMin of [2, 5, 15]) {
+    const opts = { maxGapMinutes: 30, windowRadiusMinutes: radiusMin };
+    const actual = ui.smoothSeries(series, opts);
+    const expected = naiveSmooth(series, opts);
+    assert.equal(actual.length, expected.length);
+    for (let i = 0; i < expected.length; i++) {
+      if (expected[i] === null) {
+        assert.equal(actual[i], null, `Mismatch null at index ${i}, radius ${radiusMin}`);
+      } else {
+        assert.ok(Math.abs(actual[i] - expected[i]) <= 0.1 + 1e-9 && actual[i] === expected[i], `Mismatch at index ${i}, radius ${radiusMin}: ${actual[i]} vs ${expected[i]}`);
+      }
+    }
+  }
+});
+
+test('stopCrowdStorage serializes compact v2 format, prunes old entries, reads legacy v1, and batches localStorage writes', () => {
+  const ui = dashboard();
+  let setCount = 0;
+  const origSetItem = ui.sandbox.localStorage.setItem.bind(ui.sandbox.localStorage);
+  ui.sandbox.localStorage.setItem = (k, v) => {
+    setCount++;
+    origSetItem(k, v);
+  };
+
+  const activeBuses = [
+    bus({ vehplate: 'PA1', route_code: 'A1', lat: 1.291765, lng: 103.780419, ridership: 18, capacity: 80 }),
+    bus({ vehplate: 'PA2', route_code: 'A1', lat: 1.296544, lng: 103.772569, ridership: 24, capacity: 80 }),
+    bus({ vehplate: 'PA3', route_code: 'D1', lat: 1.303876, lng: 103.774621, ridership: 30, capacity: 80 }),
+    bus({ vehplate: 'PA4', route_code: 'D2', lat: 1.294431, lng: 103.775217, ridership: 35, capacity: 80 })
+  ];
+  ui.updateLiveStopsCrowdReadings(activeBuses);
+  assert.equal(setCount, 1, 'updateLiveStopsCrowdReadings must batch all stop crowd updates into 1 localStorage write');
+
+  const stored = JSON.parse(ui.sandbox.localStorage.getItem('nus_bus_stop_crowd_v1'));
+  assert.equal(stored.v, 2, 'Stored format uses compact v2 schema');
+  assert.ok(stored.V && stored.R);
+  const inflated = ui.loadStopCrowdStorage();
+  assert.equal(inflated.byVehicle.PA1.PGP.ridership, 18);
+
+  // Pruning > 7d and 100-vehicle cap
+  const oldTs = NOW - 8 * 86400000;
+  ui.STATE.stopCrowdStorage = { byVehicle: { OLD1: { KRB: { stopCode: 'KRB', ridership: 10, capacity: 80, timestamp: oldTs, vehplate: 'OLD1', routeCode: 'A1' } } }, byRoute: {} };
+  for (let i = 0; i < 105; i++) {
+    ui.STATE.stopCrowdStorage.byVehicle[`BUS_${i}`] = { KRB: { stopCode: 'KRB', ridership: i % 50, capacity: 80, timestamp: NOW - (105 - i) * 1000, vehplate: `BUS_${i}`, routeCode: 'A1' } };
+  }
+  ui.saveStopCrowdStorage();
+  const prunedStored = JSON.parse(ui.sandbox.localStorage.getItem('nus_bus_stop_crowd_v1'));
+  assert.equal(prunedStored.V.OLD1, undefined, 'Older than 7d entry pruned');
+  assert.equal(Object.keys(prunedStored.V).length, 100, 'Capped at 100 newest vehicles');
+  assert.equal(prunedStored.V.BUS_0, undefined, 'Oldest vehicle dropped under 100-cap');
+  assert.ok(prunedStored.V.BUS_104, 'Newest vehicle retained');
+
+  // Legacy v1 compatibility
+  const legacyV1 = { byVehicle: { LEG1: { KRB: { stopCode: 'KRB', stopName: 'Kent Ridge Bus Terminal', ridership: 12, occupancy: 0.15, capacity: 80, timestamp: NOW, vehplate: 'LEG1', routeCode: 'A1' } } }, byRoute: {} };
+  ui.sandbox.localStorage.setItem('nus_bus_stop_crowd_v1', JSON.stringify(legacyV1));
+  const fromLegacy = ui.loadStopCrowdStorage();
+  assert.equal(fromLegacy.byVehicle.LEG1.KRB.ridership, 12);
+});
+
+test('spatial snapToRoute, getAnimationWaypoints, getUpstreamRoutePoint, and extractDwellSessionsFromSnapshots work accurately', () => {
+  const ui = dashboard();
+  const snapped = ui.snapToRoute(1.294238, 103.769512, 'A1');
+  assert.equal(snapped.snapped, true);
+  assert.ok(Number.isInteger(snapped._segIdx) && snapped._segIdx >= 0);
+
+  const waypoints = ui.getAnimationWaypoints(snapped.lat, snapped.lng, 1.2968, 103.7725, 'A1', snapped, null);
+  assert.ok(waypoints.length >= 2);
+  assert.equal(waypoints[0].lat, snapped.lat);
+
+  const upstream = ui.getUpstreamRoutePoint(snapped.lat, snapped.lng, 'A1', 50);
+  assert.ok(upstream && Number.isFinite(upstream.lat) && Number.isFinite(upstream.lng));
+
+  ui.STATE.stopDwellSessions = [];
+  ui.extractDwellSessionsFromSnapshots('PC500Z', [
+    { lat: 1.294238, lng: 103.769512, speed: 0, ridership: 10, timestamp: NOW - 180000 },
+    { lat: 1.294238, lng: 103.769512, speed: 1, ridership: 22, timestamp: NOW - 120000 },
+    { lat: 1.298000, lng: 103.775000, speed: 25, ridership: 22, timestamp: NOW - 60000 }
+  ]);
+  assert.equal(ui.STATE.stopDwellSessions.length, 1);
+  assert.equal(ui.STATE.stopDwellSessions[0].stopCode, 'KRB');
+  assert.equal(ui.STATE.stopDwellSessions[0].dwellSec, 120);
+  assert.equal(ui.STATE.stopDwellSessions[0].deltaPax, 12);
+});
+
+test('checkAutoRefresh uses exponential backoff when poll timestamp is unchanged and resets when poll advances', async () => {
+  const ui = dashboard();
+  let fakeNow = NOW;
+  ui.sandbox.Date.now = () => fakeNow;
+
+  const fetchCalls = [];
+  let serverPolledAt = new Date(NOW - 70000).toISOString();
+  ui.sandbox.fetch = async url => {
+    fetchCalls.push(String(url));
+    if (String(url).startsWith('/api/live')) {
+      return { ok: true, json: async () => ({ lastPolledAt: serverPolledAt, allFleet: [], buses: [] }) };
+    }
+    if (String(url).startsWith('/api/status')) {
+      return { ok: true, json: async () => ({ lastPolledAt: serverPolledAt }) };
+    }
+    if (String(url).startsWith('/api/history/24h')) {
+      return { ok: true, json: async () => ({ compact: 2, baseTs: NOW - 3600000, campus: [], routeBuckets: {}, vehicleDutyByDate: {} }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  ui.STATE.status.lastPolledAt = serverPolledAt;
+  ui.STATE.live.lastPolledAt = serverPolledAt;
+  ui.STATE.lastObservedPollAt = serverPolledAt;
+  ui.STATE.status.pollingIntervalSec = 60;
+  ui.STATE.lastFetched ||= {};
+  ui.STATE.lastFetched.analytics = fakeNow;
+
+  // Attempt 1 (missCount 0): triggers /api/live immediately; unchanged poll bumps _dueMissCount -> 1
+  ui.checkAutoRefresh();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0].startsWith('/api/live'), 'Uses lightweight /api/live probe instead of full bootstrap');
+  assert.equal(ui.STATE._dueMissCount, 1);
+  assert.ok(!fetchCalls.some(u => u.startsWith('/api/bootstrap')), 'Must not call /api/bootstrap on overdue check');
+
+  // After 5s only (needs 10s for missCount=1): skipped
+  fakeNow += 6000;
+  ui.checkAutoRefresh();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(fetchCalls.length, 1, 'Backoff suppresses probe before 10s interval elapses');
+
+  // After +4.5s (total 10.5s): triggers 2nd /api/live probe, _dueMissCount -> 2
+  fakeNow += 4500;
+  ui.checkAutoRefresh();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(ui.STATE._dueMissCount, 2);
+
+  // Next backoff is 20s: +15s is skipped
+  fakeNow += 15000;
+  ui.checkAutoRefresh();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(fetchCalls.length, 2, 'Backoff suppresses probe before 20s interval elapses');
+
+  // Server advances poll timestamp; after +5s (20s total) probe detects advance and resets _dueMissCount
+  serverPolledAt = new Date(NOW).toISOString();
+  fakeNow += 5000;
+  ui.checkAutoRefresh();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(ui.STATE._dueMissCount, 0, 'Advances poll resets _dueMissCount');
+  assert.ok(fetchCalls.some(u => u.startsWith('/api/live')));
+  assert.ok(fetchCalls.some(u => u.includes('/api/history/24h') && u.includes('compact=2')));
+});
+
+test('styles.css keeps .tab-nav free of vertical scrollbar overflow and negative button bottom margins', () => {
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.tab-nav\s*\{[^}]*overflow-y:\s*hidden/);
+  assert.doesNotMatch(css, /\[data-theme="light"\]\s+\.tab-btn\s*\{[^}]*margin-bottom:\s*-/);
 });

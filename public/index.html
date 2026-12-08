@@ -9,22 +9,6 @@
   <meta name="description" content="Live NUS shuttle bus readings, observed crowd patterns, and fleet locations. All times in Singapore time.">
   <title>NUS ISB Live Crowd Tracker</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preconnect" href="https://unpkg.com" crossorigin>
-  <link rel="dns-prefetch" href="https://unpkg.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="" defer></script>
-  <script src="app.js" defer></script>
-  <!-- Vercel Web Analytics & Speed Insights -->
-  <script>
-    window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
-    window.si = window.si || function () { (window.siq = window.siq || []).push(arguments); };
-  </script>
-  <script defer src="/_vercel/insights/script.js"></script>
-  <script defer src="/_vercel/speed-insights/script.js"></script>
   <!-- Pre-render theme initialization to prevent flash -->
   <script>
     (function() {
@@ -35,6 +19,35 @@
       } catch (e) {}
     })();
   </script>
+  <!-- Kick off bootstrap data request immediately before CSS/JS finish downloading -->
+  <script>
+    window.__bootPromise = typeof fetch === 'function'
+      ? (function() {
+          var ac = typeof AbortController === 'function' ? new AbortController() : null;
+          var timer = ac ? setTimeout(function() { ac.abort(); }, 10000) : null;
+          return fetch('/api/bootstrap?compact=2', {
+            headers: { Accept: 'application/json' },
+            signal: ac ? ac.signal : undefined
+          })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .catch(function() { return null; })
+            .finally(function() { if (timer) clearTimeout(timer); });
+        })()
+      : null;
+  </script>
+  <link rel="stylesheet" href="styles.min.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"></noscript>
+  <script src="app.min.js" defer></script>
+  <!-- Vercel Web Analytics & Speed Insights -->
+  <script>
+    window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
+    window.si = window.si || function () { (window.siq = window.siq || []).push(arguments); };
+  </script>
+  <script defer src="/_vercel/insights/script.js"></script>
+  <script defer src="/_vercel/speed-insights/script.js"></script>
 </head>
 <body>
   <header class="app-header">
@@ -57,7 +70,6 @@
       <button class="banner-close-btn" type="button" id="btnCloseBanner" aria-label="Close notification" title="Close notification">✕</button>
     </div>
     <div class="source-attribution"><span>Source: <a id="sourceLink" href="https://univus.nus.edu.sg/" target="_blank" rel="noopener noreferrer">Checking current provider…</a></span><p id="coverageSummary">Counts cover observed vehicles. Coverage depends on the current source.</p><p id="providerWarning" class="provider-warning" hidden></p></div>
-    <p class="action-message" id="actionMessage" role="status" aria-live="polite" hidden></p>
     <noscript><p class="connection-banner is-warning">Enable JavaScript to load live readings and dashboard controls.</p></noscript>
 
     <section class="summary-cards-grid" aria-label="Latest observations">

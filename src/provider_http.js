@@ -54,13 +54,16 @@ export async function requestProviderJson(url, {
             await reader.cancel();
             throw new ProviderError('Provider response is too large.', { code: 'response_too_large' });
           }
-          chunks.push(Buffer.from(value));
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         }
       } finally {
         reader.releaseLock();
         reader = undefined;
       }
-      try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      try {
+        const rawBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
+        return JSON.parse(rawBuf.toString('utf8'));
+      }
       catch { throw new ProviderError('Provider returned invalid JSON.', { code: 'invalid_json' }); }
     })()]);
   } catch (error) {

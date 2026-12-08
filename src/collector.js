@@ -101,18 +101,27 @@ export class BusCollector {
     } finally { this.currentSource = source; }
   }
 
-  async getStatus({ latestPoll } = {}) {
+  async getStatus({ latestPoll, includeTotalSnapshots = true, metaState = null } = {}) {
     const now = this.now();
-    const settingsPromise = typeof this.db.getSettings === 'function'
-      ? this.db.getSettings(['last_polled_at', 'last_attempt_at', 'last_error'])
-      : Promise.all([
-          this.db.getSetting('last_polled_at'),
-          this.db.getSetting('last_attempt_at'),
-          this.db.getSetting('last_error')
-        ]).then(([last_polled_at, last_attempt_at, last_error]) => ({ last_polled_at, last_attempt_at, last_error }));
+    const settingsPromise = metaState?.settings
+      ? Promise.resolve({
+          last_polled_at: metaState.settings.last_polled_at ?? null,
+          last_attempt_at: metaState.settings.last_attempt_at ?? null,
+          last_error: metaState.settings.last_error ?? null
+        })
+      : typeof this.db.getSettings === 'function'
+        ? this.db.getSettings(['last_polled_at', 'last_attempt_at', 'last_error'])
+        : Promise.all([
+            this.db.getSetting('last_polled_at'),
+            this.db.getSetting('last_attempt_at'),
+            this.db.getSetting('last_error')
+          ]).then(([last_polled_at, last_attempt_at, last_error]) => ({ last_polled_at, last_attempt_at, last_error }));
     const latestPromise = latestPoll !== undefined ? latestPoll : this.db.getLatestPoll(now);
+    const totalPromise = includeTotalSnapshots
+      ? (metaState ? this.db.getTotalSnapshotsCount({ metaState }) : this.db.getTotalSnapshotsCount())
+      : Promise.resolve(undefined);
     const [settings, latest, totalSnapshots] = await Promise.all([
-      settingsPromise, latestPromise, this.db.getTotalSnapshotsCount()
+      settingsPromise, latestPromise, totalPromise
     ]);
     const lastPolledAt = Number(settings.last_polled_at || 0);
     const lastAttemptAt = Number(settings.last_attempt_at || 0);

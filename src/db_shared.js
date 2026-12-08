@@ -33,7 +33,6 @@ export const SNAPSHOT_SCHEMA = `
     ridership INTEGER CHECK(ridership IS NULL OR ridership >= 0),
     UNIQUE(poll_batch_id, vehplate)
   );
-  CREATE INDEX IF NOT EXISTS idx_snapshots_poll_batch ON snapshots(poll_batch_id);
 `;
 
 export const AGGREGATE_COLUMNS = `

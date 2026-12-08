@@ -1,10 +1,15 @@
 /* Live NUS shuttle telemetry. All dashboard times use Singapore time. */
 'use strict';
 
-const TIME_ZONE = 'Asia/Singapore';
+const SG_OFFSET_MS = 8 * 60 * 60 * 1000;
 const BUCKET_MS = 1 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BUCKETS_COUNT = Math.round(DAY_MS / BUCKET_MS); // 1440 for 1m intervals
+const PAD2 = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, '0'));
+const SG_MONTHS = (() => {
+  const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', month: 'short' });
+  return Array.from({ length: 12 }, (_, m) => fmt.format(new Date(Date.UTC(2026, m, 15))));
+})();
 const $ = id => document.getElementById(id);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -49,15 +54,18 @@ function smoothSeries(values, { bridgeSingleGaps = true, maxGapMinutes = 30, buc
     return smoothed;
   }
 
-  // Full timeline series (e.g. 1440 1-minute buckets):
-  // 1. Linearly bridge gaps up to maxGapMinutes (30 min) during operating hours
+  // Full timeline series (e.g. 1440 1-minute buckets): typed Float64Array with NaN for missing
   const maxGapBuckets = Math.max(1, Math.round(maxGapMinutes * 60 * 1000 / bucketMs));
-  const bridged = [...values];
-  let lastValidIdx = null;
-
+  const bridged = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    if (bridged[i] !== null && typeof bridged[i] === 'number') {
-      if (lastValidIdx !== null && (i - lastValidIdx) > 1 && (i - lastValidIdx) <= maxGapBuckets) {
+    const v = values[i];
+    bridged[i] = (v !== null && typeof v === 'number') ? v : NaN;
+  }
+
+  let lastValidIdx = -1;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isNaN(bridged[i])) {
+      if (lastValidIdx !== -1 && (i - lastValidIdx) > 1 && (i - lastValidIdx) <= maxGapBuckets) {
         const startVal = bridged[lastValidIdx];
         const endVal = bridged[i];
         const span = i - lastValidIdx;
@@ -70,56 +78,86 @@ function smoothSeries(values, { bridgeSingleGaps = true, maxGapMinutes = 30, buc
     }
   }
 
-  // 2. Pre-computed weights for rolling triangular smoothing window
   const radiusMin = (windowRadiusMinutes !== null && windowRadiusMinutes !== undefined)
     ? windowRadiusMinutes
     : (maxGapMinutes / 2);
   const halfWindow = Math.max(1, Math.round(radiusMin * 60 * 1000 / bucketMs));
-  const weights = new Float64Array(2 * halfWindow + 1);
   const denom = halfWindow + 1;
-  for (let d = -halfWindow; d <= halfWindow; d++) {
-    weights[d + halfWindow] = 1 - Math.abs(d) / denom;
+  const invDenom = 1 / denom;
+
+  // O(n) prefix sums for exact triangular-weighted smoothing over contiguous non-NaN windows
+  const prefValid = new Int32Array(n + 1);
+  const prefVal = new Float64Array(n + 1);
+  const prefIdxVal = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    const v = bridged[i];
+    if (!Number.isNaN(v)) {
+      prefValid[i + 1] = prefValid[i] + 1;
+      prefVal[i + 1] = prefVal[i] + v;
+      prefIdxVal[i + 1] = prefIdxVal[i] + i * v;
+    } else {
+      prefValid[i + 1] = prefValid[i];
+      prefVal[i + 1] = prefVal[i];
+      prefIdxVal[i + 1] = prefIdxVal[i];
+    }
   }
 
+  let weights = null;
   const smoothed = Array(n).fill(null);
   for (let i = 0; i < n; i++) {
-    if (bridged[i] === null) continue;
+    const center = bridged[i];
+    if (Number.isNaN(center)) continue;
     const minIdx = i >= halfWindow ? i - halfWindow : 0;
     const maxIdx = i + halfWindow < n ? i + halfWindow : n - 1;
-    let weightedSum = 0;
-    let weightTotal = 0;
+    const winLen = maxIdx - minIdx + 1;
 
-    for (let j = minIdx; j <= maxIdx; j++) {
-      const val = bridged[j];
-      if (val !== null && typeof val === 'number') {
-        const w = weights[j - i + halfWindow];
-        weightedSum += val * w;
-        weightTotal += w;
-      }
-    }
-
-    if (weightTotal > 0) {
-      smoothed[i] = Math.round((weightedSum / weightTotal) * 10) / 10;
+    if (prefValid[maxIdx + 1] - prefValid[minIdx] === winLen) {
+      const cL = i - minIdx + 1;
+      const cR = maxIdx - i;
+      const sumValL = prefVal[i + 1] - prefVal[minIdx];
+      const sumIdxL = prefIdxVal[i + 1] - prefIdxVal[minIdx];
+      const sumValR = prefVal[maxIdx + 1] - prefVal[i + 1];
+      const sumIdxR = prefIdxVal[maxIdx + 1] - prefIdxVal[i + 1];
+      const leftWeighted = (1 - i * invDenom) * sumValL + sumIdxL * invDenom;
+      const rightWeighted = (1 + i * invDenom) * sumValR - sumIdxR * invDenom;
+      const weightTotal = (cL - (cL * (cL - 1) * 0.5) * invDenom) + (cR - (cR * (cR + 1) * 0.5) * invDenom);
+      smoothed[i] = weightTotal > 0 ? Math.round(((leftWeighted + rightWeighted) / weightTotal) * 10) / 10 : center;
     } else {
-      smoothed[i] = bridged[i];
+      if (!weights) {
+        weights = new Float64Array(2 * halfWindow + 1);
+        for (let d = -halfWindow; d <= halfWindow; d++) {
+          weights[d + halfWindow] = 1 - Math.abs(d) / denom;
+        }
+      }
+      let weightedSum = 0;
+      let weightTotal = 0;
+      const wOffset = halfWindow - i;
+      for (let j = minIdx; j <= maxIdx; j++) {
+        const val = bridged[j];
+        if (!Number.isNaN(val)) {
+          const w = weights[j + wOffset];
+          weightedSum += val * w;
+          weightTotal += w;
+        }
+      }
+      smoothed[i] = weightTotal > 0 ? Math.round((weightedSum / weightTotal) * 10) / 10 : center;
     }
   }
 
   return smoothed;
 }
 function formatLocalDate(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
-  const part = type => parts.find(item => item.type === type).value;
-  return `${part('year')}-${part('month')}-${part('day')}`;
+  const d = new Date(date.getTime() + SG_OFFSET_MS);
+  return `${d.getUTCFullYear()}-${PAD2[d.getUTCMonth() + 1]}-${PAD2[d.getUTCDate()]}`;
 }
 function formatTime(value, includeDate = false) {
   if (value === null || value === undefined || value === '' || value === 0) return 'Never';
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return 'Unknown';
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: TIME_ZONE, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-    ...(includeDate ? { day: '2-digit', month: 'short' } : {})
-  }).format(date);
+  const ms = typeof value === 'number' ? value : new Date(value).getTime();
+  if (!Number.isFinite(ms)) return 'Unknown';
+  const d = new Date(ms + SG_OFFSET_MS);
+  const timeStr = `${PAD2[d.getUTCHours()]}:${PAD2[d.getUTCMinutes()]}`;
+  if (!includeDate) return timeStr;
+  return `${PAD2[d.getUTCDate()]} ${SG_MONTHS[d.getUTCMonth()]}, ${timeStr}`;
 }
 function formatTimeAgo(timestamp) {
   if (!timestamp || typeof timestamp !== 'number') return '';
@@ -132,11 +170,58 @@ function formatTimeAgo(timestamp) {
   return `${Math.floor(diffHours / 24)}d ago`;
 }
 
+function inflateStopCrowdEntry(stopCode, packed, vehplate, routeCode) {
+  if (!Array.isArray(packed)) return null;
+  const [ridership, cap, timestamp, otherId, manualFlag] = packed;
+  const capacity = typeof cap === 'number' && cap > 0 ? cap : 88;
+  const occVal = capacity > 0 && typeof ridership === 'number' ? ridership / capacity : 0;
+  const stopName = (typeof STOP_BY_KEY !== 'undefined' && STOP_BY_KEY.get(stopCode)?.name) || stopCode;
+  return {
+    stopCode,
+    stopName,
+    ridership,
+    occupancy: occVal,
+    capacity,
+    crowdLevel: crowd(occVal * 100),
+    timestamp,
+    vehplate: vehplate || otherId || '',
+    routeCode: routeCode || otherId || '',
+    isManual: Boolean(manualFlag)
+  };
+}
+
 function loadStopCrowdStorage() {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('nus_bus_stop_crowd_v1') : null;
     if (!raw) return { byVehicle: {}, byRoute: {} };
     const parsed = JSON.parse(raw);
+    if (parsed && parsed.v === 2) {
+      const byVehicle = {};
+      const byRoute = {};
+      if (parsed.V && typeof parsed.V === 'object') {
+        for (const [plate, stops] of Object.entries(parsed.V)) {
+          if (!stops || typeof stops !== 'object') continue;
+          const dest = {};
+          for (const [stopCode, packed] of Object.entries(stops)) {
+            const entry = inflateStopCrowdEntry(stopCode, packed, plate, null);
+            if (entry) dest[stopCode] = entry;
+          }
+          byVehicle[plate] = dest;
+        }
+      }
+      if (parsed.R && typeof parsed.R === 'object') {
+        for (const [route, stops] of Object.entries(parsed.R)) {
+          if (!stops || typeof stops !== 'object') continue;
+          const dest = {};
+          for (const [stopCode, packed] of Object.entries(stops)) {
+            const entry = inflateStopCrowdEntry(stopCode, packed, null, route);
+            if (entry) dest[stopCode] = entry;
+          }
+          byRoute[route] = dest;
+        }
+      }
+      return { byVehicle, byRoute };
+    }
     return {
       byVehicle: parsed && typeof parsed.byVehicle === 'object' && parsed.byVehicle !== null ? parsed.byVehicle : {},
       byRoute: parsed && typeof parsed.byRoute === 'object' && parsed.byRoute !== null ? parsed.byRoute : {}
@@ -148,9 +233,46 @@ function loadStopCrowdStorage() {
 
 function saveStopCrowdStorage() {
   try {
-    if (typeof localStorage !== 'undefined' && STATE.stopCrowdStorage) {
-      localStorage.setItem('nus_bus_stop_crowd_v1', JSON.stringify(STATE.stopCrowdStorage));
+    if (typeof localStorage === 'undefined' || !STATE.stopCrowdStorage) return;
+    const cutoff = Date.now() - 7 * DAY_MS;
+    const V = {};
+    const platesWithTs = [];
+    for (const [plate, stops] of Object.entries(STATE.stopCrowdStorage.byVehicle || {})) {
+      if (!stops || typeof stops !== 'object') continue;
+      let maxTs = 0;
+      const packedStops = {};
+      let count = 0;
+      for (const [stopCode, e] of Object.entries(stops)) {
+        if (!e || (e.timestamp && e.timestamp < cutoff)) continue;
+        const ts = e.timestamp || 0;
+        if (ts > maxTs) maxTs = ts;
+        packedStops[stopCode] = [e.ridership, e.capacity || 88, ts, e.routeCode || '', e.isManual ? 1 : 0];
+        count++;
+      }
+      if (count > 0) platesWithTs.push([plate, maxTs, packedStops]);
     }
+    if (platesWithTs.length > 100) {
+      platesWithTs.sort((a, b) => b[1] - a[1]);
+      platesWithTs.length = 100;
+    }
+    for (let i = 0; i < platesWithTs.length; i++) {
+      V[platesWithTs[i][0]] = platesWithTs[i][2];
+    }
+
+    const R = {};
+    for (const [route, stops] of Object.entries(STATE.stopCrowdStorage.byRoute || {})) {
+      if (!stops || typeof stops !== 'object') continue;
+      const packedStops = {};
+      let count = 0;
+      for (const [stopCode, e] of Object.entries(stops)) {
+        if (!e || (e.timestamp && e.timestamp < cutoff)) continue;
+        packedStops[stopCode] = [e.ridership, e.capacity || 88, e.timestamp || 0, e.vehplate || '', e.isManual ? 1 : 0];
+        count++;
+      }
+      if (count > 0) R[route] = packedStops;
+    }
+
+    localStorage.setItem('nus_bus_stop_crowd_v1', JSON.stringify({ v: 2, V, R }));
   } catch {}
 }
 
@@ -184,10 +306,250 @@ const STATE = {
   leafletMap: null, busMarkers: new Map(), previousBusPositions: new Map(), stopMarkers: [], routeTraceGroup: null, tracedRoute: 'all', hoveredIndex: null, campusHourlyHoveredIndex: null,
   selectedVehiclePlate: null, vehicleDetailMap: null, vehicleDetailMetric: 'crowd', vehicleMarker: null, vehicleRouteTraceGroup: null, vehicleHoveredIndex: null, vehicleHourlyHoveredIndex: null,
   stopCrowdStorage: loadStopCrowdStorage(), vehicleSnapshotsCache: new Map(), vehicleMovement: new Map(),
+  routeDataByCode: new Map(), vehicleDataByPlate: new Map(), vehicleDutyByDate: null, vehicleHistoryFetched: new Set(), vehicleHistoryInflight: new Map(), busByPlate: new Map(),
+  _indexedHistoryRef: null, _busIndexFleetRef: null, _busIndexLiveRef: null, _dataVersion: 0, _lastHistorySelection: null,
   activeBusDwells: new Map(), stopDwellSessions: [],
-  refreshPromise: null, historyRequest: 0, nextPollAt: null, polling: false, adminToken: '',
-  waitingForNewData: false, lastObservedPollAt: null, lastDueFetchAttempt: 0
+  refreshPromise: null, historyRequest: 0, nextPollAt: null, polling: false,
+  waitingForNewData: false, lastObservedPollAt: null, lastDueFetchAttempt: 0, _bootConsumed: false
 };
+
+function rebuildBusByPlate() {
+  const map = new Map();
+  const fleet = STATE.allFleet || [];
+  const live = STATE.liveBuses || [];
+  for (let i = 0; i < fleet.length; i++) {
+    const b = fleet[i];
+    if (b?.vehplate) map.set(b.vehplate, b);
+  }
+  for (let i = 0; i < live.length; i++) {
+    const b = live[i];
+    if (b?.vehplate) map.set(b.vehplate, b);
+  }
+  STATE.busByPlate = map;
+  STATE._busIndexFleetRef = fleet;
+  STATE._busIndexLiveRef = live;
+}
+
+function findBusByPlate(plate) {
+  if (!plate) return null;
+  if (STATE._busIndexFleetRef !== STATE.allFleet || STATE._busIndexLiveRef !== STATE.liveBuses) {
+    rebuildBusByPlate();
+  }
+  return STATE.busByPlate?.get(plate) || null;
+}
+
+function isCompactHistory(h) {
+  return Boolean(h && (h.compact === true || h.compact === 2));
+}
+
+function decodeCompactV2Runs(runs, baseTs, routeCode = null) {
+  if (!Array.isArray(runs) || baseTs === null || baseTs === undefined) return [];
+  const out = [];
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (!Array.isArray(run) || run.length < 3) continue;
+    const startIdx = run[0];
+    const rArr = run[1];
+    const oArr = run[2];
+    const len = rArr.length;
+    for (let j = 0; j < len; j++) {
+      const bucket_ts = baseTs + (startIdx + j) * BUCKET_MS;
+      const r10 = rArr[j];
+      const o10 = oArr[j];
+      const row = {
+        bucket_ts,
+        avg_ridership: r10 === null || r10 === undefined ? null : r10 / 10,
+        avg_occupancy_pct: o10 === null || o10 === undefined ? null : o10 / 10
+      };
+      if (routeCode) row.route_code = routeCode;
+      out.push(row);
+    }
+  }
+  return out;
+}
+
+function ensureHistoryIndexed() {
+  const h = STATE.history24h;
+  if (!h) {
+    STATE.routeDataByCode = new Map();
+    STATE.vehicleDataByPlate = new Map();
+    STATE.vehicleDutyByDate = null;
+    STATE._indexedHistoryRef = h;
+    return;
+  }
+  if (STATE._indexedHistoryRef === h) return;
+
+  const routeByCode = new Map();
+  if (h.compact === 2) {
+    const baseTs = h.baseTs ?? null;
+    if (!Array.isArray(h.campusData) && Array.isArray(h.campus)) {
+      h.campusData = decodeCompactV2Runs(h.campus, baseTs);
+    }
+    if (h.routeBuckets && typeof h.routeBuckets === 'object') {
+      for (const code of Object.keys(h.routeBuckets)) {
+        routeByCode.set(code, decodeCompactV2Runs(h.routeBuckets[code], baseTs, code));
+      }
+    } else if (Array.isArray(h.routeData)) {
+      for (let i = 0; i < h.routeData.length; i++) {
+        const row = h.routeData[i];
+        if (!row?.route_code) continue;
+        let list = routeByCode.get(row.route_code);
+        if (!list) { list = []; routeByCode.set(row.route_code, list); }
+        list.push(row);
+      }
+    }
+    STATE.vehicleDutyByDate = h.vehicleDutyByDate || {};
+    if (Array.isArray(h.vehicleData)) {
+      const byPlate = new Map();
+      for (let i = 0; i < h.vehicleData.length; i++) {
+        const row = h.vehicleData[i];
+        if (!row?.vehplate) continue;
+        let list = byPlate.get(row.vehplate);
+        if (!list) { list = []; byPlate.set(row.vehplate, list); }
+        list.push(row);
+      }
+      STATE.vehicleDataByPlate = byPlate;
+    } else if (!h._preserveVehicleMap) {
+      STATE.vehicleDataByPlate = new Map();
+    }
+  } else if (h.compact === true) {
+    if (!Array.isArray(h.campusData) && Array.isArray(h.campus)) {
+      const campusArr = new Array(h.campus.length);
+      for (let i = 0; i < h.campus.length; i++) {
+        const tuple = h.campus[i];
+        campusArr[i] = { bucket_ts: tuple[0], avg_ridership: tuple[1], avg_occupancy_pct: tuple[2] };
+      }
+      h.campusData = campusArr;
+    }
+    if (h.routeBuckets && typeof h.routeBuckets === 'object') {
+      for (const code of Object.keys(h.routeBuckets)) {
+        const tuples = h.routeBuckets[code] || [];
+        const list = new Array(tuples.length);
+        for (let i = 0; i < tuples.length; i++) {
+          const tuple = tuples[i];
+          list[i] = { route_code: code, bucket_ts: tuple[0], avg_ridership: tuple[1], avg_occupancy_pct: tuple[2] };
+        }
+        routeByCode.set(code, list);
+      }
+    } else if (Array.isArray(h.routeData)) {
+      for (let i = 0; i < h.routeData.length; i++) {
+        const row = h.routeData[i];
+        if (!row?.route_code) continue;
+        let list = routeByCode.get(row.route_code);
+        if (!list) { list = []; routeByCode.set(row.route_code, list); }
+        list.push(row);
+      }
+    }
+    STATE.vehicleDutyByDate = h.vehicleDutyByDate || {};
+    if (Array.isArray(h.vehicleData)) {
+      const byPlate = new Map();
+      for (let i = 0; i < h.vehicleData.length; i++) {
+        const row = h.vehicleData[i];
+        if (!row?.vehplate) continue;
+        let list = byPlate.get(row.vehplate);
+        if (!list) { list = []; byPlate.set(row.vehplate, list); }
+        list.push(row);
+      }
+      STATE.vehicleDataByPlate = byPlate;
+    } else if (!h._preserveVehicleMap) {
+      STATE.vehicleDataByPlate = new Map();
+    }
+  } else {
+    if (Array.isArray(h.routeData)) {
+      for (let i = 0; i < h.routeData.length; i++) {
+        const row = h.routeData[i];
+        if (!row?.route_code) continue;
+        let list = routeByCode.get(row.route_code);
+        if (!list) { list = []; routeByCode.set(row.route_code, list); }
+        list.push(row);
+      }
+    }
+    const byPlate = new Map();
+    if (Array.isArray(h.vehicleData)) {
+      for (let i = 0; i < h.vehicleData.length; i++) {
+        const row = h.vehicleData[i];
+        if (!row?.vehplate) continue;
+        let list = byPlate.get(row.vehplate);
+        if (!list) { list = []; byPlate.set(row.vehplate, list); }
+        list.push(row);
+      }
+    }
+    STATE.vehicleDataByPlate = byPlate;
+    STATE.vehicleDutyByDate = null;
+  }
+
+  STATE.routeDataByCode = routeByCode;
+  STATE._indexedHistoryRef = h;
+  STATE._dataVersion = (STATE._dataVersion || 0) + 1;
+}
+
+function setInnerHtmlIfChanged(id, html) {
+  const el = $(id);
+  if (!el) return;
+  if (el._lastHtml === html) return;
+  el._lastHtml = html;
+  el.innerHTML = html;
+}
+
+let _leafletLoadPromise = null;
+let _leafletCssRequested = false;
+function ensureLeafletStyles() {
+  if (_leafletCssRequested || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+  _leafletCssRequested = true;
+  try {
+    if (document.querySelector?.('link[data-leaflet-css="1"]')) return;
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+    link.integrity = 'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=';
+    link.crossOrigin = '';
+    if (link.dataset) link.dataset.leafletCss = '1';
+    (document.head || document.documentElement)?.appendChild?.(link);
+  } catch {}
+}
+function ensureLeafletLoaded() {
+  if (typeof L !== 'undefined') return Promise.resolve(L);
+  if (_leafletLoadPromise) return _leafletLoadPromise;
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return Promise.resolve(null);
+  }
+  const removeNode = node => {
+    if (!node) return;
+    if (typeof node.remove === 'function') node.remove();
+    else node.parentNode?.removeChild?.(node);
+  };
+  _leafletLoadPromise = new Promise(resolve => {
+    const existing = document.querySelector?.('script[data-leaflet-loader="1"]');
+    if (existing) {
+      if (existing.dataset?.leafletFailed === '1') {
+        removeNode(existing);
+      } else {
+        existing.addEventListener('load', () => resolve(typeof L !== 'undefined' ? L : null), { once: true });
+        existing.addEventListener('error', () => {
+          if (existing.dataset) existing.dataset.leafletFailed = '1';
+          removeNode(existing);
+          _leafletLoadPromise = null;
+          resolve(null);
+        }, { once: true });
+        return;
+      }
+    }
+    const script = document.createElement('script');
+    script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    script.integrity = 'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=';
+    script.crossOrigin = '';
+    if (script.dataset) script.dataset.leafletLoader = '1';
+    script.onload = () => resolve(typeof L !== 'undefined' ? L : null);
+    script.onerror = () => {
+      if (script.dataset) script.dataset.leafletFailed = '1';
+      removeNode(script);
+      _leafletLoadPromise = null;
+      resolve(null);
+    };
+    (document.head || document.documentElement).appendChild(script);
+  });
+  return _leafletLoadPromise;
+}
 
 function getChartThemeColors() {
   const isLight = (STATE.resolvedTheme || resolveTheme()) === 'light';
@@ -247,14 +609,15 @@ function applyTheme(themePreference = STATE.theme, save = true) {
     selectTheme.value = themePreference;
   }
 
-  // Redraw active charts to pick up updated theme colors
+  // Redraw visible charts only to pick up updated theme colors
   try {
-    if (typeof renderTimelineChart === 'function') renderTimelineChart();
-    if (typeof renderHourlyBarChart === 'function') renderHourlyBarChart();
-    if (STATE.selectedVehiclePlate && typeof renderVehicleDetailChart === 'function') {
-      const bus = (STATE.liveBuses || []).find(b => b.plate === STATE.selectedVehiclePlate);
+    const tab = STATE.currentTab || 'tab-24h';
+    if (tab === 'tab-24h' && typeof renderTimelineChart === 'function') renderTimelineChart();
+    if (tab === 'tab-optimizer' && typeof renderHourlyBarChart === 'function') renderHourlyBarChart();
+    if (STATE.selectedVehiclePlate && $('vehicleDashboardModal') && !$('vehicleDashboardModal').hidden) {
+      const bus = findBusByPlate(STATE.selectedVehiclePlate);
       if (bus) {
-        renderVehicleDetailChart(bus);
+        if (typeof renderVehicleDetailChart === 'function') renderVehicleDetailChart(bus);
         if (typeof renderVehicleHourlyBarChart === 'function') renderVehicleHourlyBarChart(bus);
       }
     }
@@ -346,18 +709,12 @@ function feedContext() {
     : 'Counts cover vehicles observed in the configured route feeds and retained history.';
   return { isPublic, isUnivus, name, sourceUrl, coverage: `${coverage}${stops.length ? ` Monitored stops: ${stops.join(', ')}.` : ''}` };
 }
-function showAction(message, isError = false) {
-  setText('actionMessage', message);
-  $('actionMessage').className = `action-message ${isError ? 'is-error' : 'is-success'}`;
-  $('actionMessage').hidden = false;
-}
 
 async function requestJson(url, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
     const headers = { Accept: 'application/json', ...(options.headers || {}) };
-    if (options.method && STATE.adminToken) headers.Authorization = `Bearer ${STATE.adminToken}`;
     const fetchCache = options.cache || (options.method && options.method !== 'GET' ? 'no-store' : 'default');
     const response = await fetch(url, { ...options, headers, cache: fetchCache, signal: controller.signal });
     const data = await response.json().catch(() => { throw new Error(`Invalid server response (${response.status})`); });
@@ -369,35 +726,276 @@ async function requestJson(url, options = {}) {
   } finally { clearTimeout(timeout); }
 }
 
+const BOOT_CACHE_KEY = 'nus_isb_boot_v1';
+const BOOT_CACHE_MAX_AGE_MS = 120000;
+
+function applyStatusPayload(data) {
+  if (!data) return;
+  STATE.status = data;
+  STATE.routesMeta = data.routes || {};
+  STATE.availableDates = Array.isArray(data.availableDates) ? data.availableDates : [];
+  STATE.nextPollAt = numeric(data.nextPollInSec) === null ? null : Date.now() + data.nextPollInSec * 1000;
+  STATE.lastFetched ||= {};
+  STATE.lastFetched.status = Date.now();
+  const incomingPollAt = data.lastPolledAt;
+  if (incomingPollAt) {
+    if (!STATE.lastObservedPollAt) {
+      STATE.lastObservedPollAt = incomingPollAt;
+    } else if (new Date(incomingPollAt).getTime() > new Date(STATE.lastObservedPollAt).getTime()) {
+      STATE.lastObservedPollAt = incomingPollAt;
+      STATE.waitingForNewData = false;
+    }
+  }
+}
+
+function applyLivePayload(data) {
+  if (!data) return;
+  STATE.live = data;
+  STATE._liveVersion = (STATE._liveVersion || 0) + 1;
+  STATE._headwaysBusesRef = null;
+  STATE._bottlenecksCache = null;
+  if (!STATE.previousBusPositions) STATE.previousBusPositions = new Map();
+  if (Array.isArray(STATE.liveBuses)) {
+    const isMapActive = STATE.currentTab === 'tab-map' || Boolean(STATE.selectedVehiclePlate);
+    for (const b of STATE.liveBuses) {
+      if (b && b.vehplate && hasCoordinates(b)) {
+        if (isMapActive) {
+          const pos = snapToRoute(b.lat, b.lng, b.route_code);
+          STATE.previousBusPositions.set(b.vehplate, {
+            lat: pos.lat,
+            lng: pos.lng,
+            timestamp: b.timestamp || Date.now(),
+            _segIdx: pos._segIdx,
+            _preSnapped: true
+          });
+        } else {
+          STATE.previousBusPositions.set(b.vehplate, {
+            lat: b.lat,
+            lng: b.lng,
+            timestamp: b.timestamp || Date.now()
+          });
+        }
+      }
+    }
+  }
+  if (Array.isArray(data.allFleet)) {
+    for (let i = 0; i < data.allFleet.length; i++) {
+      const f = data.allFleet[i];
+      if (f && f.last_seen_at === undefined && f.timestamp !== undefined) {
+        f.last_seen_at = f.timestamp;
+      }
+    }
+  }
+  const derivedBuses = Array.isArray(data.buses)
+    ? data.buses
+    : (Array.isArray(data.allFleet) ? data.allFleet.filter(b => b.status === 'active') : []);
+  STATE.liveBuses = derivedBuses;
+  STATE.allFleet = Array.isArray(data.allFleet) ? data.allFleet : STATE.liveBuses;
+  rebuildBusByPlate();
+  STATE.lastFetched ||= {};
+  STATE.lastFetched.live = Date.now();
+  const incomingPollAt = data.lastPolledAt;
+  if (incomingPollAt) {
+    if (!STATE.lastObservedPollAt) {
+      STATE.lastObservedPollAt = incomingPollAt;
+    } else if (new Date(incomingPollAt).getTime() > new Date(STATE.lastObservedPollAt).getTime()) {
+      STATE.lastObservedPollAt = incomingPollAt;
+      STATE.waitingForNewData = false;
+      STATE._dueMissCount = 0;
+    }
+  }
+}
+
+function applyAnalyticsPayload(data) {
+  if (!data) return;
+  STATE.analytics = data;
+  STATE.lastFetched ||= {};
+  STATE.lastFetched.analytics = Date.now();
+  STATE._dataVersion = (STATE._dataVersion || 0) + 1;
+}
+
+function applyHistoryPayload(data, selection = `${STATE.timeMode}:${STATE.selectedDate}`) {
+  if (!data) return;
+  const sameSelection = selection === STATE._lastHistorySelection;
+  if (isCompactHistory(data) && sameSelection) {
+    data._preserveVehicleMap = true;
+  } else if (!sameSelection) {
+    STATE.vehicleDataByPlate = new Map();
+  }
+  STATE.vehicleHistoryFetched = new Set();
+  STATE._lastHistorySelection = selection;
+  STATE.history24h = data;
+  ensureHistoryIndexed();
+  if (Array.isArray(data.availableDates)) STATE.availableDates = data.availableDates;
+  STATE.lastFetched ||= {};
+  STATE.lastFetched.history = Date.now();
+}
+
+function encodeCompactV2RunsClient(tuples, baseTs) {
+  if (!Array.isArray(tuples) || !tuples.length || baseTs === null) return [];
+  const runs = [];
+  let curR = null, curO = null, prevIdx = -2;
+  for (let i = 0; i < tuples.length; i++) {
+    const t = tuples[i];
+    const idx = Math.round((t[0] - baseTs) / BUCKET_MS);
+    const r10 = t[1] === null || t[1] === undefined ? null : Math.round(t[1] * 10);
+    const o10 = t[2] === null || t[2] === undefined ? null : Math.round(t[2] * 10);
+    if (idx !== prevIdx + 1) {
+      curR = [r10];
+      curO = [o10];
+      runs.push([idx, curR, curO]);
+    } else {
+      curR.push(r10);
+      curO.push(o10);
+    }
+    prevIdx = idx;
+  }
+  return runs;
+}
+
+function compactBootHistoryForCache(h) {
+  if (!h || h.compact === 2) {
+    const { campusData, routeData, _preserveVehicleMap, routes, availableDates, ...rest } = h || {};
+    return rest;
+  }
+  if (h.compact === true && Array.isArray(h.campus) && h.routeBuckets) {
+    let baseTs = h.campus.length ? h.campus[0][0] : null;
+    for (const code of Object.keys(h.routeBuckets)) {
+      const list = h.routeBuckets[code];
+      if (list?.length && (baseTs === null || list[0][0] < baseTs)) baseTs = list[0][0];
+    }
+    const routeRuns = {};
+    for (const code of Object.keys(h.routeBuckets)) {
+      routeRuns[code] = encodeCompactV2RunsClient(h.routeBuckets[code], baseTs);
+    }
+    const { campusData, routeData, _preserveVehicleMap, routes, availableDates, ...rest } = h;
+    return {
+      ...rest,
+      compact: 2,
+      baseTs,
+      campus: encodeCompactV2RunsClient(h.campus, baseTs),
+      routeBuckets: routeRuns
+    };
+  }
+  return h;
+}
+
+function normalizeBootPayload(boot) {
+  if (!boot || !boot.status || !boot.live || !boot.history) return boot;
+  if (Array.isArray(boot.live.allFleet)) {
+    for (let i = 0; i < boot.live.allFleet.length; i++) {
+      const f = boot.live.allFleet[i];
+      if (f && f.last_seen_at === undefined && f.timestamp !== undefined) f.last_seen_at = f.timestamp;
+    }
+    if (!Array.isArray(boot.live.buses)) {
+      boot.live.buses = boot.live.allFleet.filter(b => b.status === 'active');
+    }
+  }
+  if (!boot.live.routes && boot.status.routes) boot.live.routes = boot.status.routes;
+  if (!boot.history.routes && boot.status.routes) boot.history.routes = boot.status.routes;
+  if (!boot.history.availableDates && boot.status.availableDates) boot.history.availableDates = boot.status.availableDates;
+  return boot;
+}
+
+function saveBootCache(payload) {
+  try {
+    if (typeof sessionStorage === 'undefined' || !payload?.status || !payload?.live || !payload?.history) return;
+    const fleetSource = Array.isArray(payload.live.allFleet) ? payload.live.allFleet : (payload.live.buses || []);
+    const strippedFleet = fleetSource.map(({ id, poll_batch_id, time_iso, time_str, last_seen_at, ...rest }) => rest);
+    const { buses: _b, routes: _lr, ...liveRest } = payload.live;
+    const compactPayload = {
+      status: payload.status,
+      live: { ...liveRest, allFleet: strippedFleet },
+      history: compactBootHistoryForCache(payload.history),
+      analytics: payload.analytics
+    };
+    sessionStorage.setItem(BOOT_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), payload: compactPayload }));
+  } catch {}
+}
+
+function tryHydrateBootCache() {
+  try {
+    if (typeof sessionStorage === 'undefined') return false;
+    const raw = sessionStorage.getItem(BOOT_CACHE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.savedAt || Date.now() - parsed.savedAt > BOOT_CACHE_MAX_AGE_MS) return false;
+    const boot = normalizeBootPayload(parsed.payload);
+    if (!boot?.status || !boot?.live || !boot?.history) return false;
+    applyStatusPayload(boot.status);
+    applyLivePayload(boot.live);
+    applyHistoryPayload(boot.history, 'rolling:' + STATE.selectedDate);
+    if (boot.analytics) applyAnalyticsPayload(boot.analytics);
+    // Reset freshness timestamps so refreshAllData still validates against /api/bootstrap immediately
+    STATE.lastFetched = { live: 0, status: 0, history: 0, analytics: 0 };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchVehicleHistory24h(plate) {
+  if (!plate || !isCompactHistory(STATE.history24h)) return;
+  const selection = `${STATE.timeMode}:${STATE.selectedDate}`;
+  const cacheKey = `${selection}:${plate}`;
+  if (STATE.vehicleHistoryFetched?.has(cacheKey)) return;
+  if (STATE.vehicleHistoryInflight?.has(cacheKey)) return STATE.vehicleHistoryInflight.get(cacheKey);
+
+  const url = STATE.timeMode === 'date'
+    ? `/api/history/24h?mode=date&date=${encodeURIComponent(STATE.selectedDate)}&plate=${encodeURIComponent(plate)}`
+    : `/api/history/24h?mode=rolling&plate=${encodeURIComponent(plate)}`;
+
+  const promise = (async () => {
+    try {
+      const data = await requestJson(url);
+      if (selection !== `${STATE.timeMode}:${STATE.selectedDate}`) return;
+      STATE.vehicleDataByPlate ||= new Map();
+      STATE.vehicleDataByPlate.set(plate, Array.isArray(data?.vehicleData) ? data.vehicleData : []);
+      STATE.vehicleHistoryFetched ||= new Set();
+      STATE.vehicleHistoryFetched.add(cacheKey);
+      STATE._dataVersion = (STATE._dataVersion || 0) + 1;
+      _timelineSeriesCache = null;
+
+      if (STATE.selectedTimelineVehicle === plate && STATE.currentTab === 'tab-24h') {
+        renderTimelineChart();
+      }
+      if (STATE.selectedVehiclePlate === plate && $('vehicleDashboardModal') && !$('vehicleDashboardModal').hidden) {
+        const bus = findBusByPlate(plate);
+        if (bus) {
+          renderVehicleDetailChart(bus);
+          renderVehicleHourlyBarChart(bus);
+        }
+      }
+    } catch {
+      // Ignore transient per-vehicle history fetch errors; timeline will fall back cleanly
+    } finally {
+      STATE.vehicleHistoryInflight?.delete(cacheKey);
+    }
+  })();
+  STATE.vehicleHistoryInflight ||= new Map();
+  STATE.vehicleHistoryInflight.set(cacheKey, promise);
+  return promise;
+}
+
 async function fetchHistory24h() {
   const requestId = ++STATE.historyRequest;
   const selection = `${STATE.timeMode}:${STATE.selectedDate}`;
-  const url = STATE.timeMode === 'date' ? `/api/history/24h?mode=date&date=${encodeURIComponent(STATE.selectedDate)}` : '/api/history/24h?mode=rolling';
+  const url = STATE.timeMode === 'date'
+    ? `/api/history/24h?mode=date&date=${encodeURIComponent(STATE.selectedDate)}&compact=2`
+    : '/api/history/24h?mode=rolling&compact=2';
   try {
     const data = await requestJson(url);
     if (requestId !== STATE.historyRequest || selection !== `${STATE.timeMode}:${STATE.selectedDate}`) return;
-    STATE.history24h = data;
-    const byPlate = new Map();
-    if (Array.isArray(data.vehicleData)) {
-      for (const row of data.vehicleData) {
-        if (!row || !row.vehplate) continue;
-        let list = byPlate.get(row.vehplate);
-        if (!list) {
-          list = [];
-          byPlate.set(row.vehplate, list);
-        }
-        list.push(row);
-      }
-    }
-    STATE.vehicleDataByPlate = byPlate;
+    applyHistoryPayload(data, selection);
     delete STATE.errors.history;
-    if (Array.isArray(data.availableDates)) STATE.availableDates = data.availableDates;
-    STATE.lastFetched ||= {};
-    STATE.lastFetched.history = Date.now();
+    if (STATE.selectedTimelineVehicle && STATE.selectedTimelineVehicle !== 'all') {
+      fetchVehicleHistory24h(STATE.selectedTimelineVehicle);
+    }
   } catch (error) {
     if (requestId !== STATE.historyRequest) return;
     STATE.errors.history = error.message;
     STATE.history24h = { routeData: [], campusData: [] };
+    ensureHistoryIndexed();
   }
   updateAvailableDatesDropdown();
   renderRouteFilters();
@@ -415,70 +1013,59 @@ async function refreshAllData({ forceAll = false } = {}) {
     const shouldFetchAnalytics = forceAll || (now - STATE.lastFetched.analytics >= 15 * 60 * 1000);
     const shouldFetchHistory = forceAll || (now - STATE.lastFetched.history >= 3 * 60 * 1000);
 
+    if (!forceAll && !STATE._bootConsumed && shouldFetchStatus && shouldFetchLive && shouldFetchHistory && shouldFetchAnalytics) {
+      STATE._bootConsumed = true;
+      const bootHistoryRequest = ++STATE.historyRequest;
+      let bootData = null;
+      try {
+        if (typeof window !== 'undefined' && window.__bootPromise) {
+          const headBootPromise = window.__bootPromise;
+          window.__bootPromise = null;
+          let bootTimer = null;
+          try {
+            bootData = await Promise.race([
+              headBootPromise,
+              new Promise(resolve => { bootTimer = setTimeout(() => resolve(null), 10000); })
+            ]);
+          } finally {
+            if (bootTimer) clearTimeout(bootTimer);
+          }
+        } else {
+          bootData = await requestJson('/api/bootstrap?compact=2');
+        }
+      } catch {
+        bootData = null;
+      }
+      bootData = normalizeBootPayload(bootData);
+      if (bootData && bootData.status && bootData.live && bootData.history) {
+        applyStatusPayload(bootData.status);
+        applyLivePayload(bootData.live);
+        if (bootData.analytics) applyAnalyticsPayload(bootData.analytics);
+        delete STATE.errors.status;
+        delete STATE.errors.live;
+        delete STATE.errors.analytics;
+        saveBootCache(bootData);
+
+        if (STATE.timeMode === 'rolling' && bootHistoryRequest === STATE.historyRequest) {
+          applyHistoryPayload(bootData.history, `rolling:${STATE.selectedDate}`);
+          delete STATE.errors.history;
+        } else if (STATE.timeMode === 'date' && bootHistoryRequest === STATE.historyRequest) {
+          await fetchHistory24h();
+        }
+
+        updateLiveStopsCrowdReadings(STATE.liveBuses);
+        renderAll();
+        if (STATE.selectedTimelineVehicle && STATE.selectedTimelineVehicle !== 'all') {
+          fetchVehicleHistory24h(STATE.selectedTimelineVehicle);
+        }
+        return;
+      }
+    }
+
     const resources = [];
-    if (shouldFetchStatus) {
-      resources.push(['status', '/api/status', data => {
-        STATE.status = data;
-        STATE.routesMeta = data.routes || {};
-        STATE.availableDates = Array.isArray(data.availableDates) ? data.availableDates : [];
-        STATE.nextPollAt = numeric(data.nextPollInSec) === null ? null : Date.now() + data.nextPollInSec * 1000;
-        STATE.lastFetched.status = Date.now();
-        const incomingPollAt = data.lastPolledAt;
-        if (incomingPollAt) {
-          if (!STATE.lastObservedPollAt) {
-            STATE.lastObservedPollAt = incomingPollAt;
-          } else if (new Date(incomingPollAt).getTime() > new Date(STATE.lastObservedPollAt).getTime()) {
-            STATE.lastObservedPollAt = incomingPollAt;
-            STATE.waitingForNewData = false;
-          }
-        }
-      }]);
-    }
-    if (shouldFetchLive) {
-      resources.push(['live', '/api/live', data => {
-        STATE.live = data;
-        if (!STATE.previousBusPositions) STATE.previousBusPositions = new Map();
-        if (Array.isArray(STATE.liveBuses)) {
-          const isMapActive = STATE.currentTab === 'tab-map' || Boolean(STATE.selectedVehiclePlate);
-          for (const b of STATE.liveBuses) {
-            if (b && b.vehplate && hasCoordinates(b)) {
-              if (isMapActive) {
-                const pos = snapToRoute(b.lat, b.lng, b.route_code);
-                STATE.previousBusPositions.set(b.vehplate, {
-                  lat: pos.lat,
-                  lng: pos.lng,
-                  timestamp: b.timestamp || Date.now()
-                });
-              } else {
-                STATE.previousBusPositions.set(b.vehplate, {
-                  lat: b.lat,
-                  lng: b.lng,
-                  timestamp: b.timestamp || Date.now()
-                });
-              }
-            }
-          }
-        }
-        STATE.liveBuses = Array.isArray(data.buses) ? data.buses : [];
-        STATE.allFleet = Array.isArray(data.allFleet) ? data.allFleet : STATE.liveBuses;
-        STATE.lastFetched.live = Date.now();
-        const incomingPollAt = data.lastPolledAt;
-        if (incomingPollAt) {
-          if (!STATE.lastObservedPollAt) {
-            STATE.lastObservedPollAt = incomingPollAt;
-          } else if (new Date(incomingPollAt).getTime() > new Date(STATE.lastObservedPollAt).getTime()) {
-            STATE.lastObservedPollAt = incomingPollAt;
-            STATE.waitingForNewData = false;
-          }
-        }
-      }]);
-    }
-    if (shouldFetchAnalytics) {
-      resources.push(['analytics', '/api/analytics/optimize', data => {
-        STATE.analytics = data;
-        STATE.lastFetched.analytics = Date.now();
-      }]);
-    }
+    if (shouldFetchStatus) resources.push(['status', '/api/status', applyStatusPayload]);
+    if (shouldFetchLive) resources.push(['live', '/api/live', applyLivePayload]);
+    if (shouldFetchAnalytics) resources.push(['analytics', '/api/analytics/optimize', applyAnalyticsPayload]);
 
     const fetchOptions = forceAll ? { cache: 'no-cache' } : {};
     const tasks = [
@@ -502,6 +1089,7 @@ async function refreshAllData({ forceAll = false } = {}) {
 }
 
 function renderAll() {
+  ensureHistoryIndexed();
   renderRouteFilters();
   updateAvailableDatesDropdown();
   renderStatus();
@@ -561,7 +1149,7 @@ function renderStatus() {
   setText('diagLastPolled', `${formatTime(status.lastPolledAt, true)}${status.lastPolledAt ? ' SGT' : ''}`);
   setText('diagLastAttempt', `${formatTime(status.lastAttemptAt, true)}${status.lastAttemptAt ? ' SGT' : ''}`);
   setText('diagLastError', status.lastError || 'None');
-  setText('diagStorage', status.storage === 'turso' ? 'Persistent shared history' : 'Unknown');
+  setText('diagStorage', (status.storage === 'supabase' || status.storage === 'turso') ? 'Persistent shared history' : 'Unknown');
   setText('diagToken', guest ? 'Automatic guest access · Daily renewal' : status.authMode === 'public' ? 'Public arrivals · No token required' : 'Direct route feed');
   const sessionRenewal = guest && (feed.isUnivus || status.sessionRenewAt);
   setText('diagSessionTimingLabel', sessionRenewal ? 'Guest session:' : 'Guest session expiry:');
@@ -598,6 +1186,38 @@ function renderCountdown() {
   setText('pollerCountdown', `Next update in ${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`);
 }
 
+async function probeLiveAndRefreshIfAdvanced() {
+  if (STATE.refreshPromise) return STATE.refreshPromise;
+  const prevPollAt = STATE.lastObservedPollAt;
+  STATE.refreshPromise = (async () => {
+    try {
+      const liveData = await requestJson('/api/live', { cache: 'no-cache' });
+      applyLivePayload(liveData);
+      delete STATE.errors.live;
+      if (liveData?.lastPolledAt && liveData.lastPolledAt !== prevPollAt) {
+        STATE._dueMissCount = 0;
+        updateLiveStopsCrowdReadings(STATE.liveBuses);
+        const tasks = [
+          requestJson('/api/status', { cache: 'no-cache' }).then(d => { applyStatusPayload(d); delete STATE.errors.status; }).catch(e => { STATE.errors.status = e.message; }),
+          fetchHistory24h().then(() => { STATE.lastFetched.history = Date.now(); })
+        ];
+        if (Date.now() - (STATE.lastFetched?.analytics || 0) >= 15 * 60 * 1000) {
+          tasks.push(requestJson('/api/analytics/optimize', { cache: 'no-cache' }).then(d => { applyAnalyticsPayload(d); delete STATE.errors.analytics; }).catch(e => { STATE.errors.analytics = e.message; }));
+        }
+        await Promise.allSettled(tasks);
+      } else {
+        STATE._dueMissCount = (STATE._dueMissCount || 0) + 1;
+      }
+      renderAll();
+    } catch (error) {
+      STATE._dueMissCount = (STATE._dueMissCount || 0) + 1;
+      STATE.errors.live = error.message;
+      renderStatus();
+    }
+  })().finally(() => { STATE.refreshPromise = null; });
+  return STATE.refreshPromise;
+}
+
 function checkAutoRefresh() {
   if (document.hidden || STATE.polling || STATE.status.isPolling || STATE.refreshPromise) return;
   const timestamp = STATE.live.lastPolledAt ?? STATE.status.lastPolledAt;
@@ -620,9 +1240,12 @@ function checkAutoRefresh() {
 
   if (isDue) {
     const now = Date.now();
-    if (now - (STATE.lastDueFetchAttempt || 0) >= 3000) {
+    const backoffSteps = [5000, 10000, 20000, 45000, 60000];
+    const missCount = STATE._dueMissCount || 0;
+    const waitMs = backoffSteps[Math.min(missCount, backoffSteps.length - 1)];
+    if (now - (STATE.lastDueFetchAttempt || 0) >= waitMs) {
       STATE.lastDueFetchAttempt = now;
-      refreshAllData({ forceAll: true });
+      probeLiveAndRefreshIfAdvanced();
     }
   }
 }
@@ -656,18 +1279,79 @@ function renderSummaryCards() {
 }
 
 function routeCodes() {
-  return [...new Set([...Object.keys(STATE.routesMeta), ...STATE.allFleet.map(bus => bus.route_code), ...(STATE.history24h.routeData || []).map(row => row.route_code)])].filter(Boolean).sort();
+  ensureHistoryIndexed();
+  const seen = new Set(Object.keys(STATE.routesMeta));
+  for (let i = 0; i < STATE.allFleet.length; i++) {
+    const rc = STATE.allFleet[i]?.route_code;
+    if (rc) seen.add(rc);
+  }
+  if (STATE.routeDataByCode) {
+    for (const rc of STATE.routeDataByCode.keys()) {
+      if (rc) seen.add(rc);
+    }
+  }
+  return [...seen].sort();
 }
 function renderRouteFilters() {
   const codes = routeCodes();
   for (const code of codes) if (!STATE.seenRoutes.has(code)) { STATE.seenRoutes.add(code); STATE.activeRoutes.add(code); }
-  $('routeFilterPills').innerHTML = ['CAMPUS_AVG', ...codes].map(code => `<button type="button" class="route-pill ${STATE.activeRoutes.has(code) ? 'active' : ''}" data-route="${escapeHtml(code)}" aria-pressed="${STATE.activeRoutes.has(code)}" style="--c:${routeColor(code)}"><span class="route-pill-dot"></span>${escapeHtml(code === 'CAMPUS_AVG' ? 'Observed Average' : code)}</button>`).join('');
+  setInnerHtmlIfChanged('routeFilterPills', ['CAMPUS_AVG', ...codes].map(code => `<button type="button" class="route-pill ${STATE.activeRoutes.has(code) ? 'active' : ''}" data-route="${escapeHtml(code)}" aria-pressed="${STATE.activeRoutes.has(code)}" style="--c:${routeColor(code)}"><span class="route-pill-dot"></span>${escapeHtml(code === 'CAMPUS_AVG' ? 'Observed Average' : code)}</button>`).join(''));
   for (const [id, attribute, selected, className] of [
     ['mapRouteFilterPills', 'map-route', STATE.mapRouteFilter, 'map-pill'],
     ['fleetRouteGroup', 'fleet-filter', STATE.fleetFilter, 'btn btn-sm btn-secondary']
   ]) {
-    $(id).innerHTML = ['all', ...codes].map(code => `<button type="button" class="${className} ${selected === code ? 'active' : ''}" data-${attribute}="${escapeHtml(code)}" aria-pressed="${selected === code}" style="--c:${routeColor(code)}">${escapeHtml(code === 'all' ? 'All Routes' : code)}</button>`).join('');
+    setInnerHtmlIfChanged(id, ['all', ...codes].map(code => `<button type="button" class="${className} ${selected === code ? 'active' : ''}" data-${attribute}="${escapeHtml(code)}" aria-pressed="${selected === code}" style="--c:${routeColor(code)}">${escapeHtml(code === 'all' ? 'All Routes' : code)}</button>`).join(''));
   }
+}
+
+let _objIdSeq = 0;
+const _objIds = typeof WeakMap === 'function' ? new WeakMap() : null;
+function objId(obj) {
+  if (!obj || typeof obj !== 'object' || !_objIds) return 0;
+  let id = _objIds.get(obj);
+  if (!id) {
+    id = ++_objIdSeq;
+    _objIds.set(obj, id);
+  }
+  return id;
+}
+
+function canUseOffscreenCanvas(ctx) {
+  return typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof ctx?.drawImage === 'function';
+}
+
+function getOrRenderBaseLayer(canvas, width, height, dpr, cacheKey, drawBaseFn) {
+  if (!canvas._baseCanvas) canvas._baseCanvas = document.createElement('canvas');
+  const baseCanvas = canvas._baseCanvas;
+  const targetW = Math.round(width * dpr);
+  const targetH = Math.round(height * dpr);
+  if (baseCanvas.width !== targetW || baseCanvas.height !== targetH || canvas._baseCacheKey !== cacheKey) {
+    if (baseCanvas.width !== targetW) baseCanvas.width = targetW;
+    if (baseCanvas.height !== targetH) baseCanvas.height = targetH;
+    const bctx = baseCanvas.getContext('2d');
+    if (bctx) {
+      if (typeof bctx.setTransform === 'function') bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      else bctx.scale?.(dpr, dpr);
+      bctx.clearRect(0, 0, width, height);
+      drawBaseFn(bctx);
+      canvas._baseCacheKey = cacheKey;
+    }
+  }
+  return baseCanvas;
+}
+
+let _bucketsCache = null;
+function getCachedBuckets(start, count) {
+  if (_bucketsCache && _bucketsCache.start === start && _bucketsCache.count === count) {
+    return _bucketsCache.buckets;
+  }
+  const buckets = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const ts = start + i * BUCKET_MS;
+    buckets[i] = { timestamp: ts, label: formatTime(ts, true) };
+  }
+  _bucketsCache = { start, count, buckets };
+  return buckets;
 }
 
 function chartContext(id, height) {
@@ -675,12 +1359,27 @@ function chartContext(id, height) {
   const width = canvas.parentElement.clientWidth - 28;
   if (width < 100) return null;
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = width * dpr; canvas.height = height * dpr;
-  canvas.style.width = `${width}px`; canvas.style.height = `${height}px`;
+  const targetW = width * dpr;
+  const targetH = height * dpr;
+  if (canvas.width !== targetW) canvas.width = targetW;
+  if (canvas.height !== targetH) canvas.height = targetH;
+  const wPx = `${width}px`;
+  const hPx = `${height}px`;
+  if (canvas.style) {
+    if (canvas.style.width !== wPx) canvas.style.width = wPx;
+    if (canvas.style.height !== hPx) canvas.style.height = hPx;
+  }
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
-  ctx.scale(dpr, dpr);
-  return { canvas, ctx, width, height };
+  if (typeof ctx.setTransform === 'function') {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  } else {
+    ctx.scale(dpr, dpr);
+  }
+  if (typeof ctx.clearRect === 'function') {
+    ctx.clearRect(0, 0, width, height);
+  }
+  return { canvas, ctx, width, height, dpr };
 }
 
 function navigateTimeline(direction) {
@@ -728,13 +1427,19 @@ function resetTimelineZoom() {
 let _timelineSeriesCache = null;
 
 function getCachedTimelineSeries(start, count, isSmoothed, smoothingMode = STATE.smoothing) {
+  ensureHistoryIndexed();
   const selectedVeh = STATE.selectedTimelineVehicle;
   const activeRoutesKey = [...STATE.activeRoutes].sort().join(',');
   const currentView = STATE.currentView;
   const historyRef = STATE.history24h;
+  const dataVersion = STATE._dataVersion || 0;
+  const isVehMode = selectedVeh && selectedVeh !== 'all';
+  const vehRowCount = isVehMode ? (STATE.vehicleDataByPlate?.get(selectedVeh)?.length || 0) : 0;
 
   if (_timelineSeriesCache &&
       _timelineSeriesCache.historyRef === historyRef &&
+      _timelineSeriesCache.dataVersion === dataVersion &&
+      _timelineSeriesCache.vehRowCount === vehRowCount &&
       _timelineSeriesCache.start === start &&
       _timelineSeriesCache.count === count &&
       _timelineSeriesCache.selectedVeh === selectedVeh &&
@@ -746,40 +1451,52 @@ function getCachedTimelineSeries(start, count, isSmoothed, smoothingMode = STATE
   }
 
   const seriesMap = new Map();
-  const isVehMode = selectedVeh && selectedVeh !== 'all';
   if (isVehMode) {
-    const vehBus = STATE.allFleet.find(b => b.vehplate === selectedVeh) || STATE.liveBuses.find(b => b.vehplate === selectedVeh);
+    const vehBus = findBusByPlate(selectedVeh);
     const color = routeColor(vehBus?.route_code || 'CAMPUS_AVG');
     seriesMap.set(selectedVeh, {
       code: selectedVeh, color,
-      rawValues: Array(count).fill(null), rawOccupancies: Array(count).fill(null),
-      values: Array(count).fill(null), occupancies: Array(count).fill(null)
+      rawValues: new Array(count).fill(null), rawOccupancies: new Array(count).fill(null),
+      values: new Array(count).fill(null), occupancies: new Array(count).fill(null)
     });
   } else {
     for (const code of ['CAMPUS_AVG', ...routeCodes()]) {
       if (STATE.activeRoutes.has(code)) {
         seriesMap.set(code, {
           code, color: routeColor(code),
-          rawValues: Array(count).fill(null), rawOccupancies: Array(count).fill(null),
-          values: Array(count).fill(null), occupancies: Array(count).fill(null)
+          rawValues: new Array(count).fill(null), rawOccupancies: new Array(count).fill(null),
+          values: new Array(count).fill(null), occupancies: new Array(count).fill(null)
         });
       }
     }
   }
-  const populate = (row, code) => {
-    const series = seriesMap.get(code);
+  const populate = (row, series) => {
     const index = Math.floor((row.bucket_ts - start) / BUCKET_MS);
     if (!series || index < 0 || index >= count) return;
-    series.rawValues[index] = numeric(row.avg_ridership);
-    series.rawOccupancies[index] = numeric(row.avg_occupancy_pct);
-    series.values[index] = numeric(row.avg_ridership);
-    series.occupancies[index] = numeric(row.avg_occupancy_pct);
+    const r = numeric(row.avg_ridership);
+    const o = numeric(row.avg_occupancy_pct);
+    series.rawValues[index] = r;
+    series.rawOccupancies[index] = o;
+    series.values[index] = r;
+    series.occupancies[index] = o;
   };
   if (isVehMode) {
-    (STATE.history24h.vehicleData || []).filter(r => r.vehplate === selectedVeh).forEach(row => populate(row, selectedVeh));
+    const vehSeries = seriesMap.get(selectedVeh);
+    const vehRows = STATE.vehicleDataByPlate?.get(selectedVeh) || [];
+    for (let i = 0; i < vehRows.length; i++) populate(vehRows[i], vehSeries);
   } else {
-    (STATE.history24h.routeData || []).forEach(row => populate(row, row.route_code));
-    (STATE.history24h.campusData || []).forEach(row => populate(row, 'CAMPUS_AVG'));
+    for (const [code, series] of seriesMap) {
+      if (code === 'CAMPUS_AVG') continue;
+      const rows = STATE.routeDataByCode?.get(code);
+      if (rows) {
+        for (let i = 0; i < rows.length; i++) populate(rows[i], series);
+      }
+    }
+    const campusSeries = seriesMap.get('CAMPUS_AVG');
+    if (campusSeries && Array.isArray(historyRef?.campusData)) {
+      const campusRows = historyRef.campusData;
+      for (let i = 0; i < campusRows.length; i++) populate(campusRows[i], campusSeries);
+    }
   }
   if (isSmoothed) {
     const windowRadiusMinutes = (smoothingMode === 'trend') ? 15 : 2;
@@ -788,15 +1505,27 @@ function getCachedTimelineSeries(start, count, isSmoothed, smoothingMode = STATE
       series.occupancies = smoothSeries(series.rawOccupancies, { windowRadiusMinutes });
     }
   }
-  const valuesFor = series => currentView === 'exact' ? series.values : series.occupancies;
-  const rawValuesFor = series => currentView === 'exact' ? series.rawValues : series.rawOccupancies;
-  const rawObserved = [...seriesMap.values()].flatMap(rawValuesFor).filter(value => value !== null);
-  const observed = [...seriesMap.values()].flatMap(valuesFor).filter(value => value !== null);
-  const maxY = currentView === 'exact' ? Math.max(10, Math.ceil(Math.max(0, ...observed) / 10) * 10) : Math.max(100, Math.ceil(Math.max(0, ...observed) / 25) * 25);
+  let rawObservedCount = 0;
+  let observedCount = 0;
+  let maxObserved = 0;
+  const isExact = currentView === 'exact';
+  for (const series of seriesMap.values()) {
+    const rawArr = isExact ? series.rawValues : series.rawOccupancies;
+    const valArr = isExact ? series.values : series.occupancies;
+    for (let i = 0; i < count; i++) {
+      if (rawArr[i] !== null) rawObservedCount++;
+      const v = valArr[i];
+      if (v !== null) {
+        observedCount++;
+        if (v > maxObserved) maxObserved = v;
+      }
+    }
+  }
+  const maxY = isExact ? Math.max(10, Math.ceil(maxObserved / 10) * 10) : Math.max(100, Math.ceil(maxObserved / 25) * 25);
 
   _timelineSeriesCache = {
-    historyRef, start, count, selectedVeh, activeRoutesKey, currentView, isSmoothed, smoothingMode,
-    seriesMap, rawObserved, observed, maxY
+    historyRef, dataVersion, vehRowCount, start, count, selectedVeh, activeRoutesKey, currentView, isSmoothed, smoothingMode,
+    seriesMap, rawObserved: { length: rawObservedCount }, observed: { length: observedCount }, maxY
   };
   return _timelineSeriesCache;
 }
@@ -807,7 +1536,7 @@ function renderTimelineChart() {
   const height = isMobile ? 240 : (containerW < 768 ? 310 : 420);
   const chart = chartContext('timelineChart', height);
   if (!chart) return;
-  const { canvas, ctx, width } = chart;
+  const { canvas, ctx, width, dpr } = chart;
   const padding = isMobile
     ? { top: 22, right: 14, bottom: 36, left: 40 }
     : { top: 30, right: 24, bottom: 52, left: 60 };
@@ -819,7 +1548,7 @@ function renderTimelineChart() {
   const count = BUCKETS_COUNT;
   const lastIdx = count - 1;
   const start = rolling ? Math.floor((range.end || Date.now()) / BUCKET_MS) * BUCKET_MS - lastIdx * BUCKET_MS : new Date(`${STATE.selectedDate}T00:00:00+08:00`).getTime();
-  const buckets = Array.from({ length: count }, (_, i) => ({ timestamp: start + i * BUCKET_MS, label: formatTime(start + i * BUCKET_MS, true) }));
+  const buckets = getCachedBuckets(start, count);
 
   if (!STATE.timelineZoom) {
     STATE.timelineZoom = { startIndex: 0, endIndex: lastIdx, hourSlice: 'all' };
@@ -835,7 +1564,6 @@ function renderTimelineChart() {
   } else {
     canvas.classList?.remove?.('is-zoomed');
   }
-
 
   const startLabel = buckets[startIdx]?.label || '';
   const endLabelStr = buckets[endIdx]?.label || '';
@@ -857,133 +1585,156 @@ function renderTimelineChart() {
   const rawValuesFor = series => STATE.currentView === 'exact' ? series.rawValues : series.rawOccupancies;
   const xAt = index => padding.left + (index - startIdx) / visibleCount * chartW;
   const yAt = value => padding.top + chartH * (1 - value / maxY);
-  if (STATE.currentView === 'crowd') {
-    for (const [from, to, color] of [[0, 35, 'rgba(16,185,129,.08)'], [35, 75, 'rgba(245,158,11,.08)'], [75, maxY, 'rgba(239,68,68,.08)']]) {
-      ctx.fillStyle = color; ctx.fillRect(padding.left, yAt(to), chartW, (to - from) / maxY * chartH);
-    }
-  }
   const themeColors = getChartThemeColors();
-  ctx.font = isMobile ? '10px sans-serif' : '11px sans-serif'; ctx.textAlign = 'right';
-  for (let tick = 0; tick <= 4; tick++) {
-    const value = maxY * tick / 4, y = yAt(value);
-    ctx.strokeStyle = themeColors.grid; ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(width - padding.right, y); ctx.stroke();
-    ctx.fillStyle = themeColors.axisText; ctx.fillText(`${numberLabel(value)}${STATE.currentView === 'exact' ? '' : '%'}`, padding.left - (isMobile ? 6 : 8), y + (isMobile ? 3 : 4));
-  }
-  ctx.textAlign = 'left'; ctx.fillText(STATE.currentView === 'exact' ? 'Average passengers per bus' : 'Crowd level (%)', padding.left, isMobile ? 14 : 16);
+  const useOffscreen = canUseOffscreenCanvas(ctx);
 
-  // Vertical lines dividing the view into 24 hourly parts
-  ctx.save?.();
-  ctx.strokeStyle = themeColors.isLight ? '#f1f5f9' : '#1e2b45';
-  ctx.lineWidth = 1;
-  for (let i = startIdx; i <= endIdx; i++) {
-    const d = new Date(buckets[i].timestamp);
-    const isHour = d.getUTCMinutes() === 0;
-    const isRightEdge = (i === endIdx && endIdx === count - 1);
-    if (isHour || isRightEdge) {
-      const x = Math.round(xAt(i));
-      ctx.beginPath();
-      ctx.moveTo(x, padding.top);
-      ctx.lineTo(x, padding.top + chartH);
-      ctx.stroke();
+  const drawBaseLayer = (bctx, skipHoveredDot) => {
+    if (STATE.currentView === 'crowd') {
+      for (const [from, to, color] of [[0, 35, 'rgba(16,185,129,.08)'], [35, 75, 'rgba(245,158,11,.08)'], [75, maxY, 'rgba(239,68,68,.08)']]) {
+        bctx.fillStyle = color; bctx.fillRect(padding.left, yAt(to), chartW, (to - from) / maxY * chartH);
+      }
     }
-  }
-  ctx.restore?.();
+    bctx.font = isMobile ? '10px sans-serif' : '11px sans-serif'; bctx.textAlign = 'right';
+    for (let tick = 0; tick <= 4; tick++) {
+      const value = maxY * tick / 4, y = yAt(value);
+      bctx.strokeStyle = themeColors.grid; bctx.beginPath(); bctx.moveTo(padding.left, y); bctx.lineTo(width - padding.right, y); bctx.stroke();
+      bctx.fillStyle = themeColors.axisText; bctx.fillText(`${numberLabel(value)}${STATE.currentView === 'exact' ? '' : '%'}`, padding.left - (isMobile ? 6 : 8), y + (isMobile ? 3 : 4));
+    }
+    bctx.textAlign = 'left'; bctx.fillText(STATE.currentView === 'exact' ? 'Average passengers per bus' : 'Crowd level (%)', padding.left, isMobile ? 14 : 16);
 
-  let labelStep;
-  if (visibleCount <= 60) {
-    labelStep = 15; // 15-min intervals for <=1h view
-  } else if (visibleCount <= 180) {
-    labelStep = 30; // 30-min intervals for <=3h view
-  } else if (visibleCount <= 360) {
-    labelStep = 60; // 1-hour intervals for <=6h view
-  } else if (visibleCount <= 720) {
-    labelStep = 120; // 2-hour intervals for <=12h view
-  } else {
-    labelStep = chartW < 380 ? Math.round(count / 3) : (chartW < 600 ? Math.round(count / 4) : Math.round(count / 6));
-  }
+    bctx.save?.();
+    bctx.strokeStyle = themeColors.isLight ? '#f1f5f9' : '#1e2b45';
+    bctx.lineWidth = 1;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const isHour = ((buckets[i].timestamp % 3600000) === 0);
+      const isRightEdge = (i === endIdx && endIdx === count - 1);
+      if (isHour || isRightEdge) {
+        const x = Math.round(xAt(i));
+        bctx.beginPath();
+        bctx.moveTo(x, padding.top);
+        bctx.lineTo(x, padding.top + chartH);
+        bctx.stroke();
+      }
+    }
+    bctx.restore?.();
 
-  const endX = xAt(endIdx);
-  const endLabel = isMobile ? formatTime(buckets[endIdx].timestamp) : `${formatTime(buckets[endIdx].timestamp)} SGT`;
-  const labelY = height - (isMobile ? 14 : 27);
-  ctx.textAlign = 'center';
-  for (let i = startIdx; i <= endIdx; i += labelStep) {
-    const x = xAt(i);
-    if (x - padding.left < 24 || endX - x < 52) continue;
-    ctx.fillText(formatTime(buckets[i].timestamp), x, labelY);
-  }
-  ctx.textAlign = 'left'; ctx.fillText(formatTime(buckets[startIdx].timestamp), padding.left, labelY);
-  ctx.textAlign = 'right'; ctx.fillText(endLabel, endX, labelY);
+    let labelStep;
+    if (visibleCount <= 60) labelStep = 15;
+    else if (visibleCount <= 180) labelStep = 30;
+    else if (visibleCount <= 360) labelStep = 60;
+    else if (visibleCount <= 720) labelStep = 120;
+    else labelStep = chartW < 380 ? Math.round(count / 3) : (chartW < 600 ? Math.round(count / 4) : Math.round(count / 6));
 
-  ctx.save?.();
-  ctx.beginPath?.();
-  ctx.rect?.(padding.left, padding.top, chartW, chartH);
-  ctx.clip?.();
+    const endX = xAt(endIdx);
+    const endLabel = isMobile ? formatTime(buckets[endIdx].timestamp) : `${formatTime(buckets[endIdx].timestamp)} SGT`;
+    const labelY = height - (isMobile ? 14 : 27);
+    bctx.textAlign = 'center';
+    for (let i = startIdx; i <= endIdx; i += labelStep) {
+      const x = xAt(i);
+      if (x - padding.left < 24 || endX - x < 52) continue;
+      bctx.fillText(formatTime(buckets[i].timestamp), x, labelY);
+    }
+    bctx.textAlign = 'left'; bctx.fillText(formatTime(buckets[startIdx].timestamp), padding.left, labelY);
+    bctx.textAlign = 'right'; bctx.fillText(endLabel, endX, labelY);
 
-  for (const series of seriesMap.values()) {
-    const values = valuesFor(series);
-    const rawValues = rawValuesFor(series);
-    ctx.strokeStyle = series.color; ctx.lineWidth = series.code === 'CAMPUS_AVG' ? (isMobile ? 2.5 : 3) : (isMobile ? 1.5 : 2);
-    ctx.setLineDash(series.code === 'CAMPUS_AVG' ? [5, 3] : []);
-    ctx.beginPath(); let previous = false;
+    bctx.save?.();
+    bctx.beginPath?.();
+    bctx.rect?.(padding.left, padding.top, chartW, chartH);
+    bctx.clip?.();
+
+    const dotR = isMobile ? 1.2 : 2;
     const renderStart = Math.max(0, startIdx - 1);
     const renderEnd = Math.min(count - 1, endIdx + 1);
-    for (let index = renderStart; index <= renderEnd; index++) {
-      const value = values[index];
-      if (value === null) { previous = false; continue; }
-      if (previous) ctx.lineTo(xAt(index), yAt(value)); else ctx.moveTo(xAt(index), yAt(value));
-      previous = true;
-    }
-    ctx.stroke(); ctx.setLineDash([]);
 
-    ctx.fillStyle = series.color;
-    ctx.beginPath();
-    const dotR = isMobile ? 1.2 : 2;
-    for (let index = startIdx; index <= endIdx; index++) {
-      const value = values[index];
-      if (value === null || rawValues[index] === null || STATE.hoveredIndex === index) continue;
-      const x = xAt(index), y = yAt(value);
-      ctx.moveTo(x + dotR, y);
-      ctx.arc(x, y, dotR, 0, Math.PI * 2);
-    }
-    ctx.fill();
+    for (const series of seriesMap.values()) {
+      const values = valuesFor(series);
+      const rawValues = rawValuesFor(series);
+      bctx.strokeStyle = series.color;
+      bctx.lineWidth = series.code === 'CAMPUS_AVG' ? (isMobile ? 2.5 : 3) : (isMobile ? 1.5 : 2);
+      bctx.setLineDash(series.code === 'CAMPUS_AVG' ? [5, 3] : []);
+      bctx.beginPath();
+      let previous = false;
+      for (let index = renderStart; index <= renderEnd; index++) {
+        const value = values[index];
+        if (value === null) { previous = false; continue; }
+        if (previous) bctx.lineTo(xAt(index), yAt(value)); else bctx.moveTo(xAt(index), yAt(value));
+        previous = true;
+      }
+      bctx.stroke();
+      bctx.setLineDash([]);
 
-    if (STATE.hoveredIndex !== null && STATE.hoveredIndex >= startIdx && STATE.hoveredIndex <= endIdx) {
+      bctx.fillStyle = series.color;
+      bctx.beginPath();
+      for (let index = startIdx; index <= endIdx; index++) {
+        const value = values[index];
+        if (value === null || rawValues[index] === null || (skipHoveredDot && STATE.hoveredIndex === index)) continue;
+        const x = xAt(index), y = yAt(value);
+        bctx.moveTo(x + dotR, y);
+        bctx.arc(x, y, dotR, 0, Math.PI * 2);
+      }
+      bctx.fill();
+
+      if (STATE.currentView === 'crowd') {
+        bctx.save?.();
+        for (let index = startIdx; index <= endIdx; index++) {
+          const rawOcc = series.rawOccupancies[index];
+          const val = values[index];
+          if (rawOcc !== null && rawOcc >= 95 && val !== null) {
+            const x = xAt(index), y = yAt(val);
+            bctx.beginPath();
+            bctx.arc(x, y, isMobile ? 3.5 : 4.5, 0, Math.PI * 2);
+            bctx.fillStyle = '#ef4444';
+            bctx.fill();
+            bctx.strokeStyle = '#fee2e2';
+            bctx.lineWidth = 1.5;
+            bctx.stroke();
+          }
+        }
+        bctx.restore?.();
+      }
+    }
+
+    if (!observed.length) {
+      bctx.fillStyle = themeColors.textMuted; bctx.textAlign = 'center'; bctx.font = isMobile ? '12px sans-serif' : '14px sans-serif';
+      bctx.fillText(STATE.errors.history ? 'History could not be loaded' : 'No reported readings for this view', padding.left + chartW / 2, padding.top + chartH / 2);
+    }
+    bctx.restore?.();
+  };
+
+  if (useOffscreen) {
+    const cacheKey = [
+      width, height, dpr, themeColors.isLight ? 1 : 0, objId(STATE.history24h),
+      STATE._dataVersion || 0, STATE.timeMode, STATE.selectedDate, STATE.currentView,
+      STATE.smoothing, STATE.selectedTimelineVehicle, startIdx, endIdx, start,
+      [...STATE.activeRoutes].sort().join(','), STATE.errors.history || ''
+    ].join('|');
+    const baseCanvas = getOrRenderBaseLayer(canvas, width, height, dpr, cacheKey, bctx => drawBaseLayer(bctx, false));
+    ctx.drawImage(baseCanvas, 0, 0, width, height);
+  } else {
+    drawBaseLayer(ctx, true);
+  }
+
+  if (STATE.hoveredIndex !== null && STATE.hoveredIndex >= startIdx && STATE.hoveredIndex <= endIdx) {
+    ctx.save?.();
+    ctx.beginPath?.();
+    ctx.rect?.(padding.left, padding.top, chartW, chartH);
+    ctx.clip?.();
+    const hx = xAt(STATE.hoveredIndex);
+    for (const series of seriesMap.values()) {
+      const values = valuesFor(series);
+      const rawValues = rawValuesFor(series);
       const hVal = values[STATE.hoveredIndex];
       if (hVal !== null && rawValues[STATE.hoveredIndex] !== null) {
+        ctx.fillStyle = series.color;
         ctx.beginPath();
-        ctx.arc(xAt(STATE.hoveredIndex), yAt(hVal), isMobile ? 3.5 : 4, 0, Math.PI * 2);
+        ctx.arc(hx, yAt(hVal), isMobile ? 3.5 : 4, 0, Math.PI * 2);
         ctx.fill();
       }
     }
-
-    if (STATE.currentView === 'crowd') {
-      ctx.save?.();
-      for (let index = startIdx; index <= endIdx; index++) {
-        const rawOcc = series.rawOccupancies[index];
-        const val = values[index];
-        if (rawOcc !== null && rawOcc >= 95 && val !== null) {
-          const x = xAt(index), y = yAt(val);
-          ctx.beginPath();
-          ctx.arc(x, y, isMobile ? 3.5 : 4.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#ef4444';
-          ctx.fill();
-          ctx.strokeStyle = '#fee2e2';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
-      }
-      ctx.restore?.();
-    }
-  }
-  if (!observed.length) {
-    ctx.fillStyle = themeColors.textMuted; ctx.textAlign = 'center'; ctx.font = isMobile ? '12px sans-serif' : '14px sans-serif';
-    ctx.fillText(STATE.errors.history ? 'History could not be loaded' : 'No reported readings for this view', padding.left + chartW / 2, padding.top + chartH / 2);
-  }
-  if (STATE.hoveredIndex !== null && STATE.hoveredIndex >= startIdx && STATE.hoveredIndex <= endIdx) {
     ctx.strokeStyle = themeColors.textDim; ctx.setLineDash([3, 3]); ctx.beginPath();
-    ctx.moveTo(xAt(STATE.hoveredIndex), padding.top); ctx.lineTo(xAt(STATE.hoveredIndex), padding.top + chartH); ctx.stroke(); ctx.setLineDash([]);
+    ctx.moveTo(hx, padding.top); ctx.lineTo(hx, padding.top + chartH); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore?.();
   }
-  ctx.restore?.();
 
   setText('panelTimelineTitle', rolling ? 'Rolling 24-Hour Shuttle Readings' : `Shuttle Readings · ${STATE.selectedDate}`);
   let subtitleSuffix;
@@ -1283,13 +2034,13 @@ function renderOptimizerView() {
   const error = STATE.errors.analytics;
   for (const [id, data] of [['bestWindowsList', STATE.analytics.bestWindows], ['busiestHoursList', STATE.analytics.busiestHours]]) {
     const rows = (data || []).filter(row => numeric(row.avg_occupancy_pct) !== null);
-    $(id).innerHTML = error ? emptyMarkup(`Analytics unavailable: ${error}`) : rows.length ? rows.map(row => {
+    setInnerHtmlIfChanged(id, error ? emptyMarkup(`Analytics unavailable: ${error}`) : rows.length ? rows.map(row => {
       const level = crowd(row.avg_occupancy_pct);
       return `<div class="window-item"><div><div class="window-time">${escapeHtml(hourRange(row.hour))}</div><div class="window-meta">${numberLabel(row.avg_ridership)} passengers per bus · ${numberLabel(row.occupancy_sample_count)} occupancy readings</div></div><span class="badge ${level.badge}">${percentLabel(row.avg_occupancy_pct)}</span></div>`;
-    }).join('') : emptyMarkup('Collect live occupancy history to compare observed hours.');
+    }).join('') : emptyMarkup('Collect live occupancy history to compare observed hours.'));
   }
   const routes = observedRouteSummaries();
-  $('routeSummaryCards').innerHTML = error ? emptyMarkup('Route history is unavailable.') : routes.length ? routes.map(row => `
+  setInnerHtmlIfChanged('routeSummaryCards', error ? emptyMarkup('Route history is unavailable.') : routes.length ? routes.map(row => `
     <div class="comparison-box">
       <div class="comparison-header" style="color:${routeColor(row.route_code)}">
         <span>Service ${escapeHtml(row.route_code)}</span>
@@ -1303,7 +2054,7 @@ function renderOptimizerView() {
         <div class="window-meta">${numberLabel(row.occupancy_sample_count)} occupancy readings · ${numberLabel(row.ridership_sample_count)} pax readings</div>
       </div>
     </div>
-  `).join('') : emptyMarkup('No route history collected yet.');
+  `).join('') : emptyMarkup('No route history collected yet.'));
   renderHourlyBarChart();
   renderTransitInsights();
 }
@@ -1327,7 +2078,7 @@ function renderTransitInsights() {
   }
 
   if (dwellContainer) {
-    dwellContainer.innerHTML = topStops.map(stop => {
+    setInnerHtmlIfChanged('stopDwellLeaderboard', topStops.map(stop => {
       const min = Math.floor(stop.avgDwellSec / 60);
       const sec = stop.avgDwellSec % 60;
       const dwellLabel = min > 0 ? `${min}m ${sec}s` : `${sec}s`;
@@ -1346,11 +2097,11 @@ function renderTransitInsights() {
           </div>
         </div>
       `;
-    }).join('');
+    }).join(''));
   }
 
   if (segmentContainer) {
-    segmentContainer.innerHTML = corridors.map(c => {
+    setInnerHtmlIfChanged('segmentTravelTimesList', corridors.map(c => {
       const isDelayed = c.status.includes('Delay');
       const badgeClass = isDelayed ? 'badge-warning' : 'badge-success';
       return `
@@ -1369,7 +2120,7 @@ function renderTransitInsights() {
           </div>
         </div>
       `;
-    }).join('');
+    }).join(''));
   }
 
   if (surgeContainer) {
@@ -1401,7 +2152,7 @@ function renderTransitInsights() {
       }
     }
 
-    surgeContainer.innerHTML = surges.map(s => {
+    setInnerHtmlIfChanged('lectureSurgeContainer', surges.map(s => {
       let liveBadge = '';
       if (s.isActive) {
         const liveCrowdText = s.liveOccupancy !== null ? ` · ${s.liveOccupancy}% Live Crowd` : '';
@@ -1426,7 +2177,7 @@ function renderTransitInsights() {
           <div class="surge-tip"><span class="surge-tip-icon" aria-hidden="true">💡</span><div class="surge-tip-text"><strong>Commuter Tip:</strong> ${escapeHtml(s.tip)}</div></div>
         </div>
       `;
-    }).join('');
+    }).join(''));
   }
 }
 
@@ -1447,67 +2198,143 @@ function observedRouteSummaries() {
   }));
 }
 
+function setSelectHtmlIfChanged(id, html, value) {
+  const select = $(id);
+  if (!select) return;
+  if (select._lastHtml !== html) {
+    select._lastHtml = html;
+    select.innerHTML = html;
+  }
+  if (select.value !== value) select.value = value;
+}
+
 function renderHourlyBarChart() {
   const containerW = $('hourlyBarChart')?.parentElement?.clientWidth || 1100;
   const isMobile = containerW < 520;
   const height = isMobile ? 200 : 260;
   const chart = chartContext('hourlyBarChart', height);
   if (!chart) return;
-  const { canvas, ctx, width } = chart;
+  const { canvas, ctx, width, dpr } = chart;
   const left = isMobile ? 38 : 50, top = 20, chartW = width - (isMobile ? 50 : 70), chartH = height - (isMobile ? 55 : 70);
   const rows = STATE.errors.analytics ? [] : STATE.analytics.campusHourly || [];
-  const values = new Map(rows.map(row => [row.hour, numeric(row.avg_occupancy_pct)]));
-  const ridershipMap = new Map(rows.map(row => [row.hour, numeric(row.avg_ridership)]));
-  const sampleMap = new Map(rows.map(row => [row.hour, numeric(row.sample_count)]));
-  const occSampleMap = new Map(rows.map(row => [row.hour, numeric(row.occupancy_sample_count)]));
-  const crowdMap = new Map(rows.map(row => [row.hour, row.crowd_level]));
-  const maxY = Math.max(100, Math.ceil(Math.max(0, ...[...values.values()].filter(value => value !== null)) / 25) * 25);
-  const themeColors = getChartThemeColors();
-  ctx.font = isMobile ? '10px sans-serif' : '11px sans-serif'; ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const value = maxY * i / 4, y = top + chartH * (1 - i / 4);
-    ctx.strokeStyle = themeColors.grid; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + chartW, y); ctx.stroke();
-    ctx.fillStyle = themeColors.axisText; ctx.fillText(`${numberLabel(value)}%`, left - (isMobile ? 6 : 8), y + (isMobile ? 3 : 4));
+  const values = new Map();
+  const ridershipMap = new Map();
+  const sampleMap = new Map();
+  const occSampleMap = new Map();
+  const crowdMap = new Map();
+  let maxVal = 0;
+  let hasData = false;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const h = row.hour;
+    const occ = numeric(row.avg_occupancy_pct);
+    values.set(h, occ);
+    ridershipMap.set(h, numeric(row.avg_ridership));
+    sampleMap.set(h, numeric(row.sample_count));
+    occSampleMap.set(h, numeric(row.occupancy_sample_count));
+    crowdMap.set(h, row.crowd_level);
+    if (occ !== null) {
+      hasData = true;
+      if (occ > maxVal) maxVal = occ;
+    }
   }
+  const maxY = Math.max(100, Math.ceil(maxVal / 25) * 25);
+  const themeColors = getChartThemeColors();
   const slotW = chartW / 24;
   const barWidth = Math.max(6, slotW * 0.65);
-  for (let hour = 0; hour < 24; hour++) {
-    const value = values.get(hour);
-    const x = left + hour * slotW;
-    const barX = x + (slotW - barWidth) / 2;
-    const isHovered = STATE.campusHourlyHoveredIndex === hour;
+  const labelStep = chartW < 500 ? 4 : 2;
+  const labelY = top + chartH + (isMobile ? 16 : 20);
+  const useOffscreen = canUseOffscreenCanvas(ctx);
 
-    if (isHovered) {
+  const drawStaticBase = (bctx, drawLabels) => {
+    bctx.font = isMobile ? '10px sans-serif' : '11px sans-serif'; bctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const value = maxY * i / 4, y = top + chartH * (1 - i / 4);
+      bctx.strokeStyle = themeColors.grid; bctx.beginPath(); bctx.moveTo(left, y); bctx.lineTo(left + chartW, y); bctx.stroke();
+      bctx.fillStyle = themeColors.axisText; bctx.fillText(`${numberLabel(value)}%`, left - (isMobile ? 6 : 8), y + (isMobile ? 3 : 4));
+    }
+    for (let hour = 0; hour < 24; hour++) {
+      const value = values.get(hour);
+      const x = left + hour * slotW;
+      const barX = x + (slotW - barWidth) / 2;
+      const isHovered = STATE.campusHourlyHoveredIndex === hour;
+
+      if (drawLabels) {
+        if (isHovered) {
+          bctx.fillStyle = themeColors.hoverSlot;
+          bctx.fillRect(x, top, slotW, chartH);
+        }
+        bctx.textAlign = 'center';
+        bctx.fillStyle = isHovered ? themeColors.hoverText : themeColors.textMuted;
+        if (hour % labelStep === 0 || isHovered) {
+          bctx.fillText(String(hour).padStart(2, '0'), barX + barWidth / 2, labelY);
+        }
+      }
+
+      if (value === undefined || value === null) {
+        bctx.textAlign = 'center';
+        bctx.fillStyle = (drawLabels && isHovered) ? themeColors.textDim : themeColors.nullDot;
+        bctx.fillText('·', barX + barWidth / 2, top + chartH - 5);
+        continue;
+      }
+
+      const barH = value === 0 ? 4 : Math.max(3, value / maxY * chartH);
+      const barY = top + chartH - barH;
+      bctx.fillStyle = crowd(value).color;
+      bctx.fillRect(barX, barY, barWidth, barH);
+
+      if (drawLabels && isHovered) {
+        bctx.strokeStyle = themeColors.hoverStroke;
+        bctx.lineWidth = 1.5;
+        if (typeof bctx.strokeRect === 'function') bctx.strokeRect(barX, barY, barWidth, barH);
+      }
+    }
+    if (!hasData) {
+      bctx.fillStyle = themeColors.textMuted; bctx.textAlign = 'center';
+      bctx.fillText('No hourly occupancy readings available', left + chartW / 2, top + chartH / 2);
+    }
+  };
+
+  if (useOffscreen) {
+    const cacheKey = [
+      width, height, dpr, themeColors.isLight ? 1 : 0, objId(STATE.analytics),
+      STATE._dataVersion || 0, STATE.errors.analytics || ''
+    ].join('|');
+    const baseCanvas = getOrRenderBaseLayer(canvas, width, height, dpr, cacheKey, bctx => drawStaticBase(bctx, false));
+    ctx.drawImage(baseCanvas, 0, 0, width, height);
+
+    ctx.font = isMobile ? '10px sans-serif' : '11px sans-serif';
+    ctx.textAlign = 'center';
+    const hoveredHour = STATE.campusHourlyHoveredIndex;
+    for (let hour = 0; hour < 24; hour++) {
+      const isHovered = hoveredHour === hour;
+      if (hour % labelStep === 0 || isHovered) {
+        const barX = left + hour * slotW + (slotW - barWidth) / 2;
+        ctx.fillStyle = isHovered ? themeColors.hoverText : themeColors.textMuted;
+        ctx.fillText(String(hour).padStart(2, '0'), barX + barWidth / 2, labelY);
+      }
+    }
+    if (hoveredHour !== null && hoveredHour >= 0 && hoveredHour < 24) {
+      const value = values.get(hoveredHour);
+      const x = left + hoveredHour * slotW;
+      const barX = x + (slotW - barWidth) / 2;
       ctx.fillStyle = themeColors.hoverSlot;
       ctx.fillRect(x, top, slotW, chartH);
+      if (value === undefined || value === null) {
+        ctx.fillStyle = themeColors.textDim;
+        ctx.fillText('·', barX + barWidth / 2, top + chartH - 5);
+      } else {
+        const barH = value === 0 ? 4 : Math.max(3, value / maxY * chartH);
+        const barY = top + chartH - barH;
+        ctx.fillStyle = crowd(value).color;
+        ctx.fillRect(barX, barY, barWidth, barH);
+        ctx.strokeStyle = themeColors.hoverStroke;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(barX, barY, barWidth, barH);
+      }
     }
-
-    ctx.textAlign = 'center';
-    ctx.fillStyle = isHovered ? themeColors.hoverText : themeColors.textMuted;
-    if (hour % (chartW < 500 ? 4 : 2) === 0 || isHovered) {
-      ctx.fillText(String(hour).padStart(2, '0'), barX + barWidth / 2, top + chartH + (isMobile ? 16 : 20));
-    }
-
-    if (value === undefined || value === null) {
-      ctx.fillStyle = isHovered ? themeColors.textDim : themeColors.nullDot;
-      ctx.fillText('·', barX + barWidth / 2, top + chartH - 5);
-      continue;
-    }
-
-    const barH = value === 0 ? 4 : Math.max(3, value / maxY * chartH);
-    const barY = top + chartH - barH;
-    ctx.fillStyle = crowd(value).color;
-    ctx.fillRect(barX, barY, barWidth, barH);
-
-    if (isHovered) {
-      ctx.strokeStyle = themeColors.hoverStroke;
-      ctx.lineWidth = 1.5;
-      if (typeof ctx.strokeRect === 'function') ctx.strokeRect(barX, barY, barWidth, barH);
-    }
-  }
-
-  if (![...values.values()].some(value => value !== null)) {
-    ctx.fillStyle = themeColors.textMuted; ctx.textAlign = 'center'; ctx.fillText('No hourly occupancy readings available', left + chartW / 2, top + chartH / 2);
+  } else {
+    drawStaticBase(ctx, true);
   }
 
   canvas._hourlyMeta = {
@@ -1519,21 +2346,11 @@ function renderHourlyBarChart() {
 function busReadingsMarkup(bus) {
   const pct = occupancy(bus), level = busCrowd(bus);
   let stopRow = '';
-  if (hasCoordinates(bus) && typeof NUS_BUS_STOPS !== 'undefined' && typeof getDistanceToStop === 'function') {
-    let nearestDist = Infinity;
-    let nearestName = '';
-    const serviced = typeof NUS_ROUTE_STOPS !== 'undefined' ? NUS_ROUTE_STOPS[bus.route_code] : null;
-    for (const stop of NUS_BUS_STOPS) {
-      if (serviced && !serviced.has(stop.name) && !serviced.has(stop.code)) continue;
-      const d = getDistanceToStop(bus.lat, bus.lng, stop.lat, stop.lng);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearestName = stop.name;
-      }
-    }
-    if (nearestName && nearestDist < 5000) {
-      const isAt = nearestDist <= 180;
-      stopRow = `<div class="bus-meta-row stop-hint"><span class="stop-near-label">${isAt ? '📍 At Stop:' : '⚡ Near Stop:'} <strong>${escapeHtml(nearestName)}</strong> (${Math.round(nearestDist)}m)</span></div>`;
+  if (hasCoordinates(bus)) {
+    const nearest = findNearestRouteStop(bus.lat, bus.lng, bus.route_code);
+    if (nearest && nearest.dist < 5000) {
+      const isAt = nearest.dist <= 180;
+      stopRow = `<div class="bus-meta-row stop-hint"><span class="stop-near-label">${isAt ? '📍 At Stop:' : '⚡ Near Stop:'} <strong>${escapeHtml(nearest.stop.name)}</strong> (${Math.round(nearest.dist)}m)</span></div>`;
     }
   }
   return `<div class="bus-crowd-row"><span class="bus-pax">${numberLabel(bus.ridership)} <small>/ ${numberLabel(bus.capacity)} pax</small></span><span style="color:${level.color}">${percentLabel(pct)}</span></div>
@@ -1543,10 +2360,14 @@ function busReadingsMarkup(bus) {
     <div class="bus-meta-row last-seen">Last observed: ${escapeHtml(formatTime(lastSeen(bus), true))}${lastSeen(bus) ? ' SGT' : ''}</div>`;
 }
 function renderFleetGrid() {
+  ensureHistoryIndexed();
   const all = STATE.allFleet;
-  const buses = all.filter(bus => (STATE.fleetFilter === 'all' || bus.route_code === STATE.fleetFilter) &&
-    (STATE.fleetStatusFilter === 'all' || fleetStatus(bus) === STATE.fleetStatusFilter) &&
-    `${bus.vehplate} ${bus.route_code}`.toLocaleLowerCase().includes(STATE.fleetSearch));
+  const search = STATE.fleetSearch;
+  const routeF = STATE.fleetFilter;
+  const statusF = STATE.fleetStatusFilter;
+  const buses = all.filter(bus => (routeF === 'all' || bus.route_code === routeF) &&
+    (statusF === 'all' || fleetStatus(bus) === statusF) &&
+    `${bus.vehplate} ${bus.route_code}`.toLocaleLowerCase().includes(search));
   const known = STATE.live.knownFleetCount ?? STATE.status.knownFleetCount;
   const noRecentPull = telemetryStale() && !STATE.liveBuses.length;
   setText('fleetTotalCount', numberLabel(known));
@@ -1559,12 +2380,17 @@ function renderFleetGrid() {
   setText('filterStatusStale', `Stale (${numberLabel(STATE.live.staleCount)})`);
   setText('fleetResultCount', `${buses.length} of ${all.length} observed vehicles match`);
   if (!buses.length) {
-    $('fleetGrid').innerHTML = emptyMarkup(all.length ? 'No vehicles match these filters. Try another plate, route, or status.' : STATE.errors.live ? 'Fleet data could not be loaded. The dashboard will retry automatically.' : STATE.live.lastPolledAt ? 'The latest live pull returned no vehicles. Vehicles will appear here when reported by the feed.' : 'No vehicles have been observed yet. Use Poll Now to collect live readings.');
+    setInnerHtmlIfChanged('fleetGrid', emptyMarkup(all.length ? 'No vehicles match these filters. Try another plate, route, or status.' : STATE.errors.live ? 'Fleet data could not be loaded. The dashboard will retry automatically.' : STATE.live.lastPolledAt ? 'The latest live pull returned no vehicles. Vehicles will appear here when reported by the feed.' : 'No vehicles have been observed yet. Use Poll Now to collect live readings.'));
     return;
   }
   const stale = telemetryStale();
   computeAllRouteHeadways(STATE.liveBuses);
-  $('fleetGrid').innerHTML = buses.map(bus => {
+  const todayStr = formatLocalDate();
+  const dayBounds = getSingaporeDayBounds();
+  const labelPrefix = STATE.timeMode === 'date' && STATE.selectedDate && STATE.selectedDate !== todayStr
+    ? STATE.selectedDate
+    : 'Today';
+  const html = buses.map(bus => {
     const status = fleetStatus(bus), active = status === 'active', level = busCrowd(bus);
     const isStale = status === 'stale' || stale;
     const isLiveActive = active && !stale;
@@ -1575,11 +2401,8 @@ function renderFleetGrid() {
     const bunchedBadge = isLiveActive && hw && hw.isBunched
       ? `<span class="badge badge-bunched">⚠️ Bunched (${hw.headwayFromPrevMin || '1.5'}m behind ${escapeHtml(hw.prevPlate || 'bus')})</span>`
       : '';
-    const duty = getVehicleDutySummary(bus.vehplate);
+    const duty = getVehicleDutySummary(bus.vehplate, null, dayBounds);
     const dutyBadge = `<span class="badge ${duty.badgeClass}">${duty.profile}</span>`;
-    const labelPrefix = STATE.timeMode === 'date' && STATE.selectedDate && STATE.selectedDate !== formatLocalDate()
-      ? STATE.selectedDate
-      : 'Today';
     const dutyTelemetry = `<div class="bus-duty-telemetry" style="font-size:0.75rem;color:#94a3b8;margin-top:4px;">📅 ${labelPrefix}: ${duty.activeHoursLabel} active · ~${duty.distanceKm} km</div>`;
 
     const statusBadgeClass = isLiveActive ? 'badge-info badge-active' : isStale ? 'badge-secondary badge-stale' : 'badge-secondary badge-inactive';
@@ -1588,209 +2411,69 @@ function renderFleetGrid() {
 
     return `<article class="${cardClass}" data-plate="${escapeHtml(bus.vehplate)}" tabindex="0" role="button" aria-label="Open vehicle dashboard for ${escapeHtml(bus.vehplate)}"><div class="bus-card-top"><span class="bus-route-badge" style="background-color:${routeColor(bus.route_code)}">${escapeHtml(bus.route_code)}</span><span class="bus-plate">${escapeHtml(bus.vehplate)}</span></div><div class="bus-card-status"><span class="badge ${statusBadgeClass}">${statusDot}${label}</span><span class="badge ${level.badge}">${level.label} occupancy</span>${bunchedBadge}${dutyBadge}</div>${busReadingsMarkup(bus)}${dutyTelemetry}${reasonHtml}<span class="bus-card-click-hint">Click to view bus dashboard →</span></article>`;
   }).join('');
+  setInnerHtmlIfChanged('fleetGrid', html);
 }
 
 // Official NUS Kent Ridge campus bus stops (synced with uNivUS ESB API)
 const NUS_BUS_STOPS = [
-  {
-    "name": "COM 3 (School of Computing)",
-    "code": "COM3",
-    "lat": 1.294431,
-    "lng": 103.775217
-  },
-  {
-    "name": "Opp TCOMS",
-    "code": "TCOMS-OPP",
-    "lat": 1.293789,
-    "lng": 103.776715
-  },
-  {
-    "name": "Prince George's Park (PGP)",
-    "code": "PGP",
-    "lat": 1.291765,
-    "lng": 103.780419
-  },
-  {
-    "name": "Kent Ridge MRT (Exit A)",
-    "code": "KR-MRT",
-    "lat": 1.29482,
-    "lng": 103.784413
-  },
-  {
-    "name": "Faculty of Science (LT27)",
-    "code": "LT27",
-    "lat": 1.297421,
-    "lng": 103.780941
-  },
-  {
-    "name": "University Hall",
-    "code": "UHALL",
-    "lat": 1.297127,
-    "lng": 103.778822
-  },
-  {
-    "name": "Opp University Health Centre",
-    "code": "UHC-OPP",
-    "lat": 1.298788,
-    "lng": 103.775612
-  },
-  {
-    "name": "NUS Museum",
-    "code": "MUSEUM",
-    "lat": 1.301081,
-    "lng": 103.77369
-  },
-  {
-    "name": "University Town (UTown)",
-    "code": "UTOWN",
-    "lat": 1.303876,
-    "lng": 103.774621
-  },
-  {
-    "name": "University Health Centre (UHC)",
-    "code": "UHC",
-    "lat": 1.29891,
-    "lng": 103.776103
-  },
-  {
-    "name": "Opp University Hall",
-    "code": "UHALL-OPP",
-    "lat": 1.297574,
-    "lng": 103.778088
-  },
-  {
-    "name": "Faculty of Science (S17)",
-    "code": "S17",
-    "lat": 1.297519,
-    "lng": 103.78073
-  },
-  {
-    "name": "Opp Kent Ridge MRT",
-    "code": "KR-MRT-OPP",
-    "lat": 1.294962,
-    "lng": 103.784556
-  },
-  {
-    "name": "Prince George's Park Residences (PGPR)",
-    "code": "PGPR",
-    "lat": 1.290994,
-    "lng": 103.781153
-  },
-  {
-    "name": "TCOMS",
-    "code": "TCOMS",
-    "lat": 1.293654,
-    "lng": 103.776898
-  },
-  {
-    "name": "Opp Hon Sui Sen Memorial Library",
-    "code": "HSSML-OPP",
-    "lat": 1.292798,
-    "lng": 103.774978
-  },
-  {
-    "name": "Opp NUSS Guild House",
-    "code": "NUSS-OPP",
-    "lat": 1.293208,
-    "lng": 103.772618
-  },
-  {
-    "name": "Ventus (Opp LT13)",
-    "code": "LT13-OPP",
-    "lat": 1.29534,
-    "lng": 103.770617
-  },
-  {
-    "name": "Information Technology (IT)",
-    "code": "IT",
-    "lat": 1.297204,
-    "lng": 103.772688
-  },
-  {
-    "name": "Opp Yusof Ishak House (Opp YIH)",
-    "code": "YIH-OPP",
-    "lat": 1.298904,
-    "lng": 103.774118
-  },
-  {
-    "name": "Yusof Ishak House (YIH)",
-    "code": "YIH",
-    "lat": 1.298885,
-    "lng": 103.774377
-  },
-  {
-    "name": "Central Library (CLB)",
-    "code": "CLB",
-    "lat": 1.296544,
-    "lng": 103.772569
-  },
-  {
-    "name": "Lecture Theatre 13 (LT13)",
-    "code": "LT13",
-    "lat": 1.294552,
-    "lng": 103.770635
-  },
-  {
-    "name": "Faculty of Arts (AS5)",
-    "code": "AS5",
-    "lat": 1.293619,
-    "lng": 103.771475
-  },
-  {
-    "name": "Business School (BIZ 2)",
-    "code": "BIZ2",
-    "lat": 1.293223,
-    "lng": 103.775068
-  },
-  {
-    "name": "Kent Ridge Bus Terminal",
-    "code": "KRB",
-    "lat": 1.294536,
-    "lng": 103.77
-  },
-  {
-    "name": "Opp SDE 3",
-    "code": "SDE3-OPP",
-    "lat": 1.297799,
-    "lng": 103.769603
-  },
-  {
-    "name": "The Japanese Primary School",
-    "code": "JP-SCH-16151",
-    "lat": 1.30077,
-    "lng": 103.769904
-  },
-  {
-    "name": "Kent Vale",
-    "code": "KV",
-    "lat": 1.301899,
-    "lng": 103.769455
-  },
-  {
-    "name": "Raffles Hall",
-    "code": "RAFFLES",
-    "lat": 1.300946,
-    "lng": 103.772703
-  }
-];
+  ['COM 3 (School of Computing)', 'COM3', 1.294431, 103.775217],
+  ['Opp TCOMS', 'TCOMS-OPP', 1.293789, 103.776715],
+  ["Prince George's Park (PGP)", 'PGP', 1.291765, 103.780419],
+  ['Kent Ridge MRT (Exit A)', 'KR-MRT', 1.29482, 103.784413],
+  ['Faculty of Science (LT27)', 'LT27', 1.297421, 103.780941],
+  ['University Hall', 'UHALL', 1.297127, 103.778822],
+  ['Opp University Health Centre', 'UHC-OPP', 1.298788, 103.775612],
+  ['NUS Museum', 'MUSEUM', 1.301081, 103.77369],
+  ['University Town (UTown)', 'UTOWN', 1.303876, 103.774621],
+  ['University Health Centre (UHC)', 'UHC', 1.29891, 103.776103],
+  ['Opp University Hall', 'UHALL-OPP', 1.297574, 103.778088],
+  ['Faculty of Science (S17)', 'S17', 1.297519, 103.78073],
+  ['Opp Kent Ridge MRT', 'KR-MRT-OPP', 1.294962, 103.784556],
+  ["Prince George's Park Residences (PGPR)", 'PGPR', 1.290994, 103.781153],
+  ['TCOMS', 'TCOMS', 1.293654, 103.776898],
+  ['Opp Hon Sui Sen Memorial Library', 'HSSML-OPP', 1.292798, 103.774978],
+  ['Opp NUSS Guild House', 'NUSS-OPP', 1.293208, 103.772618],
+  ['Ventus (Opp LT13)', 'LT13-OPP', 1.29534, 103.770617],
+  ['Information Technology (IT)', 'IT', 1.297204, 103.772688],
+  ['Opp Yusof Ishak House (Opp YIH)', 'YIH-OPP', 1.298904, 103.774118],
+  ['Yusof Ishak House (YIH)', 'YIH', 1.298885, 103.774377],
+  ['Central Library (CLB)', 'CLB', 1.296544, 103.772569],
+  ['Lecture Theatre 13 (LT13)', 'LT13', 1.294552, 103.770635],
+  ['Faculty of Arts (AS5)', 'AS5', 1.293619, 103.771475],
+  ['Business School (BIZ 2)', 'BIZ2', 1.293223, 103.775068],
+  ['Kent Ridge Bus Terminal', 'KRB', 1.294536, 103.77],
+  ['Opp SDE 3', 'SDE3-OPP', 1.297799, 103.769603],
+  ['The Japanese Primary School', 'JP-SCH-16151', 1.30077, 103.769904],
+  ['Kent Vale', 'KV', 1.301899, 103.769455],
+  ['Raffles Hall', 'RAFFLES', 1.300946, 103.772703]
+].map(([name, code, lat, lng]) => ({ name, code, lat, lng }));
 
 const NUS_TERMINAL_CODES = new Set(['UTOWN', 'KRB', 'PGP', 'PGPR', 'COM3', 'KV']);
 
+const STOP_BY_KEY = new Map();
+for (let i = 0; i < NUS_BUS_STOPS.length; i++) {
+  const s = NUS_BUS_STOPS[i];
+  if (s.code && !STOP_BY_KEY.has(s.code)) STOP_BY_KEY.set(s.code, s);
+  if (s.name && !STOP_BY_KEY.has(s.name)) STOP_BY_KEY.set(s.name, s);
+}
+const SORTED_BUS_STOPS = [...NUS_BUS_STOPS].sort((a, b) => a.name.localeCompare(b.name));
+const TERMINAL_STOPS = NUS_BUS_STOPS.filter(s => NUS_TERMINAL_CODES.has(s.code));
+
 function nearestTerminal(lat, lng) {
-  if (typeof lat !== 'number' || typeof lng !== 'number' || !Array.isArray(NUS_BUS_STOPS)) return null;
-  let closest = null;
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !TERMINAL_STOPS.length) return null;
+  let closestName = null;
   let minDist = Infinity;
-  for (const stop of NUS_BUS_STOPS) {
-    if (!NUS_TERMINAL_CODES.has(stop.code)) continue;
+  for (let i = 0; i < TERMINAL_STOPS.length; i++) {
+    const stop = TERMINAL_STOPS[i];
     const dLat = (lat - stop.lat) * 111000;
     const dLng = (lng - stop.lng) * 110970;
     const dist = Math.hypot(dLat, dLng);
     if (dist < minDist) {
       minDist = dist;
-      closest = { name: stop.name, dist };
+      closestName = stop.name;
     }
   }
-  return closest && closest.dist <= 350 ? closest.name : null;
+  return minDist <= 350 ? closestName : null;
 }
 
 function inactiveReason(bus, nowMs = Date.now()) {
@@ -1909,18 +2592,59 @@ function inactiveReasonMarkup(bus) {
 }
 
 // High-precision road-aligned route geometries derived from official uNivUS stop sequences
-const NUS_ROUTE_PATHS = {"A1":[[1.29402,103.76931],[1.29415,103.76950],[1.29424,103.76965],[1.29415,103.76985],[1.29403,103.77000],[1.29391,103.77014],[1.29392,103.77015],[1.29395,103.77019],[1.29398,103.77025],[1.29401,103.77031],[1.29403,103.77035],[1.29417,103.77029],[1.29443,103.77022],[1.29469,103.77017],[1.29479,103.77017],[1.29492,103.7702],[1.29504,103.77029],[1.29511,103.7704],[1.29514,103.77041],[1.29518,103.77053],[1.29517,103.77056],[1.29518,103.7706],[1.29509,103.77058],[1.29506,103.77057],[1.29497,103.77056],[1.29496,103.77056],[1.29479,103.77055],[1.29459,103.77057],[1.29454,103.77059],[1.29445,103.77061],[1.29434,103.77065],[1.29423,103.77069],[1.29417,103.77071],[1.29411,103.77075],[1.2939,103.77091],[1.29379,103.77102],[1.2937,103.77115],[1.29362,103.77128],[1.29355,103.77143],[1.29354,103.77146],[1.2935,103.7716],[1.29348,103.77176],[1.29345,103.77196],[1.29343,103.77211],[1.29341,103.77218],[1.29337,103.77235],[1.29334,103.77247],[1.29329,103.77258],[1.29324,103.7727],[1.29318,103.7728],[1.29308,103.77298],[1.29295,103.77317],[1.29268,103.77348],[1.2926,103.77355],[1.29256,103.77359],[1.29241,103.77376],[1.29234,103.77392],[1.2923,103.77404],[1.29229,103.77407],[1.29222,103.77423],[1.29221,103.77425],[1.29216,103.77441],[1.29215,103.77444],[1.29232,103.77456],[1.29248,103.77467],[1.29281,103.77492],[1.29288,103.77497],[1.2931,103.7751],[1.2932,103.77513],[1.29324,103.77514],[1.29333,103.77517],[1.29342,103.77519],[1.29355,103.77523],[1.29363,103.77526],[1.29368,103.77533],[1.2937,103.77538],[1.29371,103.7755],[1.29372,103.77555],[1.29373,103.77582],[1.29374,103.77597],[1.29374,103.77602],[1.29372,103.77615],[1.29374,103.77645],[1.29377,103.77672],[1.29377,103.7768],[1.29377,103.77684],[1.29376,103.77687],[1.29356,103.77718],[1.29351,103.77725],[1.29314,103.7778],[1.29309,103.7779],[1.29305,103.77801],[1.29301,103.77813],[1.29298,103.77827],[1.29296,103.77862],[1.29294,103.77872],[1.29292,103.77885],[1.29289,103.77894],[1.29287,103.77897],[1.29284,103.77904],[1.29278,103.77914],[1.29265,103.77932],[1.29255,103.77945],[1.29236,103.77972],[1.29233,103.77976],[1.29228,103.77983],[1.29226,103.7799],[1.29219,103.78009],[1.29216,103.78015],[1.29216,103.78015],[1.29212,103.7802],[1.29207,103.78024],[1.29201,103.78028],[1.29195,103.78031],[1.29188,103.78034],[1.29177,103.78036],[1.29175,103.78036],[1.29171,103.78037],[1.29164,103.78039],[1.2915,103.78044],[1.29142,103.78049],[1.2914,103.7805],[1.29129,103.78059],[1.29122,103.7807],[1.29118,103.78075],[1.29114,103.78085],[1.29112,103.78099],[1.29113,103.78111],[1.29116,103.78132],[1.29118,103.78145],[1.29127,103.7817],[1.29146,103.78211],[1.29164,103.78251],[1.29181,103.78287],[1.29196,103.78318],[1.29182,103.78328],[1.29164,103.78348],[1.2916,103.78353],[1.29167,103.78361],[1.29189,103.78385],[1.29212,103.78409],[1.29216,103.78413],[1.29221,103.78418],[1.29225,103.78423],[1.29226,103.78423],[1.29244,103.78443],[1.29279,103.78478],[1.29289,103.78487],[1.29302,103.78499],[1.29316,103.78504],[1.29323,103.78505],[1.29327,103.78506],[1.29332,103.78506],[1.29339,103.78505],[1.29349,103.78502],[1.29368,103.78494],[1.29371,103.78494],[1.29385,103.78492],[1.29407,103.7849],[1.2941,103.7849],[1.29415,103.78489],[1.29419,103.78488],[1.29423,103.78486],[1.29427,103.78484],[1.29449,103.7847],[1.29466,103.78458],[1.29473,103.78453],[1.29503,103.78433],[1.29519,103.78423],[1.29526,103.78419],[1.2953,103.78412],[1.29531,103.78408],[1.29532,103.78404],[1.29533,103.78397],[1.29532,103.78388],[1.29532,103.7838],[1.29525,103.78381],[1.29523,103.78381],[1.29524,103.78386],[1.29522,103.7839],[1.29514,103.78397],[1.29509,103.78405],[1.29504,103.78411],[1.29494,103.78419],[1.29483,103.78427],[1.29474,103.78432],[1.29449,103.78445],[1.29445,103.78447],[1.29442,103.78445],[1.29439,103.78444],[1.29437,103.78437],[1.29437,103.78433],[1.2944,103.78429],[1.29453,103.78423],[1.29466,103.78417],[1.29471,103.78414],[1.29479,103.7841],[1.29486,103.78407],[1.29494,103.784],[1.29497,103.78398],[1.29506,103.78387],[1.29509,103.78385],[1.2951,103.78384],[1.29512,103.78384],[1.2952,103.78382],[1.29523,103.78381],[1.29525,103.78381],[1.29532,103.7838],[1.29532,103.78373],[1.29532,103.7837],[1.29532,103.78366],[1.29532,103.78362],[1.29539,103.78362],[1.2954,103.7837],[1.2954,103.78373],[1.29541,103.78379],[1.29542,103.78384],[1.29544,103.78395],[1.29548,103.784],[1.29553,103.78401],[1.29596,103.78377],[1.29604,103.78371],[1.29607,103.78368],[1.29615,103.78363],[1.29623,103.78357],[1.29636,103.78345],[1.29645,103.78336],[1.2965,103.78331],[1.29664,103.78312],[1.29675,103.78294],[1.29677,103.7829],[1.29679,103.78289],[1.2969,103.78271],[1.29691,103.78267],[1.29692,103.78262],[1.29693,103.78252],[1.29693,103.78243],[1.29694,103.78237],[1.29696,103.78221],[1.29702,103.78208],[1.29717,103.78186],[1.2973,103.78168],[1.29734,103.78159],[1.29738,103.78152],[1.29738,103.78151],[1.29742,103.7814],[1.29744,103.78125],[1.29744,103.78121],[1.29744,103.78109],[1.29744,103.781],[1.29744,103.78094],[1.29743,103.78087],[1.29743,103.7808],[1.29742,103.78076],[1.29742,103.78072],[1.29741,103.78065],[1.29741,103.78057],[1.29741,103.78049],[1.29742,103.78044],[1.29743,103.78039],[1.29741,103.7803],[1.29737,103.78014],[1.29732,103.77999],[1.29726,103.77987],[1.29725,103.77984],[1.2972,103.7797],[1.29716,103.77958],[1.29713,103.77945],[1.29713,103.77938],[1.29713,103.77924],[1.29713,103.77909],[1.29718,103.77892],[1.29721,103.77885],[1.29727,103.77864],[1.29733,103.7785],[1.29736,103.77841],[1.29741,103.77827],[1.29753,103.77793],[1.29763,103.77768],[1.29768,103.7776],[1.29771,103.77754],[1.29776,103.77748],[1.29787,103.77733],[1.29797,103.7772],[1.29809,103.77706],[1.29828,103.77687],[1.29848,103.77673],[1.29866,103.77658],[1.29872,103.77649],[1.29879,103.77637],[1.29885,103.7762],[1.29888,103.77611],[1.29888,103.77602],[1.29888,103.77596],[1.29888,103.77593],[1.29885,103.77576],[1.29884,103.77561],[1.29884,103.77559],[1.29886,103.77542],[1.29886,103.7754],[1.2989,103.77525],[1.29907,103.77497],[1.29916,103.77487],[1.2992,103.77482],[1.29921,103.77474],[1.29924,103.77467],[1.29926,103.77462],[1.29923,103.77454],[1.2992,103.77451],[1.29915,103.77443],[1.29907,103.77439],[1.29893,103.7743],[1.29889,103.77428],[1.2988,103.77423],[1.29869,103.77415],[1.29848,103.77398],[1.29835,103.77385],[1.29824,103.7737],[1.29816,103.77357],[1.29796,103.77326],[1.29791,103.77321],[1.29786,103.77316],[1.29776,103.7731],[1.29769,103.77306],[1.29755,103.77301],[1.29733,103.77293],[1.29712,103.77285],[1.29706,103.77281],[1.29694,103.77276],[1.29685,103.7727],[1.29674,103.77263],[1.2967,103.7726],[1.29664,103.77255],[1.29662,103.77252],[1.29661,103.77251],[1.29653,103.77243],[1.29651,103.77241],[1.29645,103.77235],[1.29643,103.77232],[1.29641,103.7723],[1.29635,103.7722],[1.29629,103.772],[1.29625,103.77183],[1.29624,103.77171],[1.29624,103.77158],[1.29625,103.77143],[1.29627,103.77106],[1.29627,103.77101],[1.29627,103.77091],[1.2962,103.7709],[1.29615,103.7709],[1.29605,103.77089],[1.29588,103.77087],[1.29569,103.7708],[1.29551,103.77073],[1.29535,103.77065],[1.29518,103.7706],[1.29517,103.77056],[1.29515,103.77054],[1.29511,103.77043],[1.29511,103.7704],[1.29502,103.77038],[1.29488,103.77036],[1.29472,103.77037],[1.29459,103.77038],[1.29441,103.77042],[1.29426,103.77046],[1.29414,103.77052],[1.29395,103.77062],[1.2938,103.77075],[1.29365,103.7709],[1.29354,103.77103],[1.29348,103.77111],[1.29344,103.77113],[1.2934,103.77112],[1.29336,103.77109],[1.29333,103.77105],[1.2934,103.77096],[1.29349,103.77085],[1.29359,103.77075],[1.2937,103.77063],[1.29386,103.77046],[1.29391,103.77042],[1.29403,103.77035],[1.29417,103.77029],[1.29443,103.77022],[1.29457,103.77019],[1.29450,103.76995],[1.29440,103.76970],[1.29424,103.76950],[1.29402,103.76931]],"A2":[[1.29402,103.76931],[1.29397,103.76928],[1.29391,103.76925],[1.29384,103.76919],[1.29365,103.76907],[1.29363,103.76904],[1.29353,103.76896],[1.29344,103.76889],[1.29333,103.7688],[1.29324,103.76873],[1.2932,103.7687],[1.293,103.76854],[1.29274,103.76835],[1.29249,103.76816],[1.29245,103.76813],[1.29233,103.76804],[1.29244,103.76791],[1.29255,103.768],[1.2926,103.76803],[1.29281,103.7682],[1.29324,103.76853],[1.29337,103.76864],[1.29355,103.76877],[1.2937,103.76889],[1.29375,103.76892],[1.2939,103.76903],[1.29393,103.76906],[1.29402,103.76912],[1.29411,103.76917],[1.29438,103.76932],[1.29464,103.76942],[1.29488,103.76949],[1.29495,103.7695],[1.29513,103.76953],[1.29525,103.76954],[1.29545,103.76955],[1.29576,103.76955],[1.29598,103.76957],[1.29605,103.76957],[1.29615,103.76957],[1.29614,103.76974],[1.29614,103.76977],[1.29614,103.7698],[1.29619,103.76995],[1.29624,103.77015],[1.29635,103.77053],[1.29639,103.77074],[1.2964,103.77094],[1.2964,103.77101],[1.29639,103.77107],[1.29636,103.77161],[1.29637,103.77178],[1.2964,103.77195],[1.29644,103.77205],[1.29649,103.77214],[1.29656,103.77222],[1.29658,103.77225],[1.29662,103.77228],[1.29667,103.77232],[1.29672,103.77235],[1.29683,103.77243],[1.29698,103.77239],[1.29702,103.77239],[1.29709,103.77238],[1.29714,103.77238],[1.29717,103.7724],[1.2972,103.77241],[1.29723,103.77242],[1.29727,103.77244],[1.29717,103.77267],[1.29727,103.77244],[1.29723,103.77242],[1.2972,103.77241],[1.29717,103.7724],[1.29714,103.77238],[1.29709,103.77238],[1.29702,103.77239],[1.29701,103.77242],[1.2969,103.7725],[1.29697,103.77257],[1.2971,103.77267],[1.29726,103.77279],[1.29743,103.7729],[1.29759,103.77296],[1.29771,103.773],[1.29779,103.77303],[1.29789,103.7731],[1.298,103.7732],[1.29819,103.77346],[1.29833,103.77368],[1.29845,103.77384],[1.2986,103.77398],[1.2987,103.77405],[1.29882,103.77414],[1.29887,103.77417],[1.29918,103.77435],[1.29928,103.77439],[1.29935,103.77442],[1.29947,103.77444],[1.29957,103.77448],[1.29961,103.77451],[1.29971,103.77452],[1.2998,103.77452],[1.29991,103.77452],[1.29997,103.77451],[1.30007,103.77449],[1.30018,103.77445],[1.30034,103.77437],[1.30046,103.77431],[1.3005,103.77425],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30064,103.77403],[1.30067,103.77398],[1.30076,103.77382],[1.30083,103.7737],[1.3009,103.77358],[1.30096,103.77343],[1.30098,103.77338],[1.30102,103.77323],[1.30103,103.77314],[1.30111,103.77314],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30104,103.77367],[1.30103,103.77368],[1.301,103.77377],[1.30095,103.77385],[1.30083,103.77404],[1.3008,103.77409],[1.30078,103.77414],[1.30075,103.77418],[1.30076,103.7742],[1.30076,103.77422],[1.30075,103.77424],[1.30074,103.77427],[1.30072,103.77429],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.3006,103.77434],[1.30055,103.77437],[1.30046,103.77443],[1.30035,103.7745],[1.30022,103.77456],[1.30008,103.77462],[1.29996,103.77464],[1.29986,103.77465],[1.29968,103.77465],[1.29963,103.77466],[1.29957,103.77467],[1.29953,103.77468],[1.29949,103.77469],[1.29941,103.7747],[1.29928,103.77479],[1.29923,103.77481],[1.2992,103.77482],[1.29916,103.77487],[1.29907,103.77497],[1.2989,103.77525],[1.29886,103.7754],[1.29886,103.77542],[1.29884,103.77559],[1.29885,103.77576],[1.29888,103.77593],[1.29888,103.77596],[1.29888,103.77602],[1.29888,103.7761],[1.29888,103.77611],[1.29885,103.7762],[1.29879,103.77637],[1.29872,103.77649],[1.29866,103.77658],[1.29848,103.77673],[1.29828,103.77687],[1.29809,103.77706],[1.29797,103.7772],[1.29787,103.77733],[1.29776,103.77748],[1.29771,103.77754],[1.29768,103.7776],[1.29763,103.77768],[1.29753,103.77793],[1.29747,103.77811],[1.29741,103.77827],[1.29736,103.77841],[1.29733,103.7785],[1.29727,103.77864],[1.29718,103.77892],[1.29713,103.77909],[1.29713,103.77924],[1.29713,103.77938],[1.29713,103.77945],[1.29716,103.77958],[1.2972,103.7797],[1.29725,103.77984],[1.29726,103.77987],[1.29732,103.77999],[1.29737,103.78014],[1.29741,103.7803],[1.29743,103.78039],[1.29744,103.78043],[1.29746,103.78051],[1.29749,103.78068],[1.29749,103.78073],[1.29751,103.78101],[1.2975,103.78121],[1.29749,103.78132],[1.29747,103.78142],[1.29744,103.78155],[1.29739,103.78164],[1.29731,103.78176],[1.29724,103.78185],[1.29716,103.78197],[1.2971,103.78207],[1.29704,103.78223],[1.29703,103.78226],[1.29702,103.78237],[1.29701,103.78239],[1.297,103.78244],[1.29699,103.78251],[1.29699,103.78253],[1.29699,103.78261],[1.29698,103.78271],[1.29697,103.78275],[1.29696,103.78286],[1.29692,103.78293],[1.29693,103.78297],[1.29692,103.783],[1.2969,103.78303],[1.29688,103.78305],[1.29686,103.78305],[1.29683,103.78306],[1.29667,103.78323],[1.29657,103.78336],[1.29647,103.78347],[1.29636,103.78357],[1.29632,103.78362],[1.29627,103.78366],[1.29619,103.78373],[1.29607,103.78381],[1.29587,103.78392],[1.29571,103.78405],[1.2956,103.78414],[1.29559,103.78418],[1.29557,103.78421],[1.29553,103.78423],[1.29549,103.78424],[1.29545,103.78424],[1.29536,103.78428],[1.29495,103.78455],[1.29491,103.78458],[1.29457,103.78484],[1.29453,103.78486],[1.29439,103.78493],[1.2942,103.785],[1.29409,103.78501],[1.29399,103.78502],[1.29389,103.78502],[1.29377,103.78503],[1.29367,103.78504],[1.29358,103.78507],[1.29356,103.78508],[1.29354,103.78509],[1.29349,103.78513],[1.29339,103.78522],[1.29334,103.78527],[1.29324,103.78537],[1.29318,103.78531],[1.29313,103.78526],[1.29286,103.785],[1.29237,103.7845],[1.29229,103.78443],[1.29213,103.78425],[1.29209,103.7842],[1.29205,103.78415],[1.29188,103.78398],[1.2916,103.78367],[1.29153,103.7836],[1.2916,103.78353],[1.29164,103.78348],[1.29182,103.78328],[1.29196,103.78318],[1.29181,103.78287],[1.29164,103.78251],[1.29146,103.78211],[1.29127,103.7817],[1.29118,103.78145],[1.29116,103.78145],[1.29114,103.78145],[1.2911,103.78143],[1.29108,103.78139],[1.29105,103.78133],[1.29104,103.7813],[1.29102,103.78124],[1.291,103.78121],[1.291,103.78109],[1.291,103.78107],[1.29101,103.78105],[1.2911,103.7807],[1.29114,103.78073],[1.29118,103.78075],[1.29122,103.7807],[1.29129,103.78059],[1.2914,103.7805],[1.29142,103.78049],[1.2915,103.78044],[1.29164,103.78039],[1.29171,103.78037],[1.29177,103.78036],[1.29188,103.78034],[1.29195,103.78031],[1.29201,103.78028],[1.29207,103.78024],[1.29212,103.7802],[1.29216,103.78015],[1.29216,103.78015],[1.29219,103.78009],[1.29226,103.7799],[1.29228,103.77983],[1.29233,103.77976],[1.29236,103.77972],[1.29255,103.77945],[1.29265,103.77932],[1.29278,103.77914],[1.29284,103.77904],[1.29287,103.77897],[1.29289,103.77894],[1.29292,103.77885],[1.29294,103.77872],[1.29296,103.77862],[1.29298,103.77827],[1.29301,103.77813],[1.29305,103.77801],[1.29309,103.7779],[1.29314,103.7778],[1.29351,103.77725],[1.29356,103.77718],[1.29371,103.77694],[1.29376,103.77687],[1.29377,103.77684],[1.29377,103.7768],[1.29374,103.77645],[1.29372,103.77615],[1.29374,103.77602],[1.29374,103.77597],[1.29373,103.77582],[1.29372,103.77555],[1.29371,103.7755],[1.2937,103.77538],[1.29368,103.77533],[1.29363,103.77526],[1.29355,103.77523],[1.29342,103.77519],[1.29333,103.77517],[1.29324,103.77514],[1.2931,103.7751],[1.29288,103.77497],[1.29283,103.77494],[1.29281,103.77492],[1.29248,103.77467],[1.29232,103.77456],[1.29215,103.77444],[1.29216,103.77441],[1.29221,103.77425],[1.29219,103.77411],[1.29217,103.77406],[1.29214,103.77402],[1.292,103.77391],[1.29215,103.77386],[1.29229,103.77381],[1.29241,103.77376],[1.29256,103.77359],[1.2926,103.77355],[1.29268,103.77348],[1.29295,103.77317],[1.29308,103.77298],[1.29318,103.7728],[1.29324,103.7727],[1.29326,103.77264],[1.29329,103.77258],[1.29334,103.77247],[1.29337,103.77235],[1.29341,103.77218],[1.29343,103.77211],[1.29345,103.77196],[1.29348,103.77176],[1.2935,103.7716],[1.29355,103.77143],[1.29362,103.77128],[1.2937,103.77115],[1.29379,103.77102],[1.2939,103.77091],[1.29411,103.77075],[1.29417,103.77071],[1.29423,103.77069],[1.29434,103.77065],[1.29445,103.77061],[1.29459,103.77057],[1.29479,103.77055],[1.29496,103.77056],[1.29497,103.77056],[1.29506,103.77057],[1.29509,103.77058],[1.29518,103.7706],[1.29533,103.77065],[1.29518,103.7706],[1.29517,103.77056],[1.29515,103.77054],[1.29511,103.77043],[1.29511,103.7704],[1.29502,103.77038],[1.29488,103.77036],[1.29472,103.77037],[1.29459,103.77038],[1.29441,103.77042],[1.29426,103.77046],[1.29414,103.77052],[1.29395,103.77062],[1.2938,103.77075],[1.29365,103.7709],[1.29354,103.77103],[1.29348,103.77111],[1.29344,103.77113],[1.2934,103.77112],[1.29336,103.77109],[1.29333,103.77105],[1.2934,103.77096],[1.29349,103.77085],[1.29359,103.77075],[1.2937,103.77063],[1.29386,103.77046],[1.29391,103.77042],[1.29403,103.77035],[1.29417,103.77029],[1.29443,103.77022],[1.29447,103.77021],[1.29440,103.76970],[1.29424,103.76950],[1.29402,103.76931]],"D1":[[1.29443,103.77522],[1.29387,103.77546],[1.29384,103.77547],[1.29371,103.7755],[1.2937,103.77538],[1.29368,103.77533],[1.29363,103.77526],[1.29355,103.77523],[1.29342,103.77519],[1.29333,103.77517],[1.29324,103.77514],[1.2931,103.7751],[1.29288,103.77497],[1.29283,103.77494],[1.29281,103.77492],[1.29248,103.77467],[1.29232,103.77456],[1.29215,103.77444],[1.29216,103.77441],[1.29221,103.77425],[1.29219,103.77411],[1.29217,103.77406],[1.29214,103.77402],[1.292,103.77391],[1.29215,103.77386],[1.29229,103.77381],[1.29241,103.77376],[1.29256,103.77359],[1.2926,103.77355],[1.29268,103.77348],[1.29295,103.77317],[1.29308,103.77298],[1.29318,103.7728],[1.29324,103.7727],[1.29326,103.77264],[1.29329,103.77258],[1.29334,103.77247],[1.29337,103.77235],[1.29341,103.77218],[1.29343,103.77211],[1.29345,103.77196],[1.29348,103.77176],[1.2935,103.7716],[1.29355,103.77143],[1.29362,103.77128],[1.2937,103.77115],[1.29379,103.77102],[1.2939,103.77091],[1.29411,103.77075],[1.29417,103.77071],[1.29423,103.77069],[1.29434,103.77065],[1.29445,103.77061],[1.29459,103.77057],[1.29479,103.77055],[1.29496,103.77056],[1.29497,103.77056],[1.29506,103.77057],[1.29509,103.77058],[1.29518,103.7706],[1.29533,103.77065],[1.29535,103.77065],[1.29551,103.77073],[1.29569,103.7708],[1.29588,103.77087],[1.29605,103.77089],[1.29615,103.7709],[1.2962,103.7709],[1.29627,103.77091],[1.2964,103.77094],[1.2964,103.77101],[1.29639,103.77107],[1.29636,103.77161],[1.29637,103.77178],[1.2964,103.77195],[1.29644,103.77205],[1.29649,103.77214],[1.29656,103.77222],[1.29658,103.77225],[1.29662,103.77228],[1.29667,103.77232],[1.29672,103.77235],[1.29683,103.77243],[1.29698,103.77239],[1.29702,103.77239],[1.29709,103.77238],[1.29714,103.77238],[1.29717,103.7724],[1.2972,103.77241],[1.29723,103.77242],[1.29727,103.77244],[1.29717,103.77267],[1.29727,103.77244],[1.29723,103.77242],[1.2972,103.77241],[1.29717,103.7724],[1.29714,103.77238],[1.29709,103.77238],[1.29702,103.77239],[1.29701,103.77242],[1.2969,103.7725],[1.29697,103.77257],[1.2971,103.77267],[1.29726,103.77279],[1.29743,103.7729],[1.29759,103.77296],[1.29771,103.773],[1.29779,103.77303],[1.29789,103.7731],[1.298,103.7732],[1.29819,103.77346],[1.29833,103.77368],[1.29845,103.77384],[1.2986,103.77398],[1.2987,103.77405],[1.29882,103.77414],[1.29887,103.77417],[1.29918,103.77435],[1.29928,103.77439],[1.29935,103.77442],[1.29947,103.77444],[1.29957,103.77448],[1.29961,103.77451],[1.29971,103.77452],[1.2998,103.77452],[1.29991,103.77452],[1.29997,103.77451],[1.30007,103.77449],[1.30018,103.77445],[1.30034,103.77437],[1.30046,103.77431],[1.3005,103.77425],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30064,103.77403],[1.30067,103.77398],[1.30076,103.77382],[1.30083,103.7737],[1.3009,103.77358],[1.30096,103.77343],[1.30098,103.77338],[1.30102,103.77323],[1.30103,103.77314],[1.30111,103.77314],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30104,103.77367],[1.30103,103.77368],[1.301,103.77377],[1.30095,103.77385],[1.30083,103.77404],[1.3008,103.77409],[1.30078,103.77414],[1.30075,103.77418],[1.30076,103.7742],[1.30077,103.77421],[1.30079,103.77424],[1.30086,103.77432],[1.30089,103.77437],[1.3009,103.77439],[1.30097,103.77443],[1.30111,103.77447],[1.30132,103.77448],[1.30145,103.77446],[1.30164,103.77439],[1.30172,103.77434],[1.30232,103.77406],[1.30257,103.77398],[1.30277,103.77395],[1.30289,103.77396],[1.30303,103.77399],[1.30316,103.77405],[1.30323,103.7741],[1.30329,103.77416],[1.30336,103.77423],[1.3035,103.77442],[1.30358,103.77454],[1.30364,103.77466],[1.30365,103.77468],[1.30368,103.77479],[1.30369,103.77503],[1.30364,103.77527],[1.30366,103.77543],[1.30368,103.77548],[1.30369,103.77553],[1.30372,103.77552],[1.30375,103.77551],[1.30378,103.77552],[1.30381,103.77553],[1.30383,103.77555],[1.30384,103.77558],[1.30385,103.77561],[1.30384,103.77564],[1.30383,103.77566],[1.30382,103.77568],[1.30379,103.7757],[1.30377,103.77571],[1.30375,103.77571],[1.30372,103.7757],[1.3037,103.77569],[1.30368,103.77567],[1.30366,103.77565],[1.30365,103.77562],[1.30366,103.77559],[1.30367,103.77556],[1.30369,103.77553],[1.30368,103.77548],[1.30366,103.77543],[1.30364,103.77527],[1.30363,103.77515],[1.30357,103.77503],[1.30355,103.77499],[1.30354,103.77495],[1.30352,103.77486],[1.3035,103.77477],[1.30349,103.77468],[1.30346,103.77457],[1.30342,103.77441],[1.30338,103.77432],[1.30336,103.77423],[1.30329,103.77416],[1.30323,103.7741],[1.30316,103.77405],[1.30303,103.77399],[1.30289,103.77396],[1.30277,103.77395],[1.30257,103.77398],[1.30232,103.77406],[1.30172,103.77434],[1.30164,103.77439],[1.30145,103.77446],[1.30132,103.77448],[1.30111,103.77447],[1.30097,103.77443],[1.3009,103.77439],[1.30089,103.77437],[1.30084,103.77437],[1.30075,103.77433],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.3006,103.77434],[1.30055,103.77437],[1.30046,103.77443],[1.30035,103.7745],[1.30022,103.77456],[1.30008,103.77462],[1.29996,103.77464],[1.29986,103.77465],[1.29968,103.77465],[1.29963,103.77466],[1.29957,103.77467],[1.29953,103.77468],[1.29949,103.77469],[1.29941,103.7747],[1.29935,103.7747],[1.2993,103.77467],[1.29926,103.77462],[1.29923,103.77454],[1.2992,103.77451],[1.29915,103.77443],[1.29907,103.77439],[1.29893,103.7743],[1.29889,103.77428],[1.2988,103.77423],[1.29869,103.77415],[1.29848,103.77398],[1.29835,103.77385],[1.29824,103.7737],[1.29816,103.77357],[1.29796,103.77326],[1.29791,103.77321],[1.29786,103.77316],[1.29776,103.7731],[1.29769,103.77306],[1.29755,103.77301],[1.29733,103.77293],[1.29712,103.77285],[1.29706,103.77281],[1.29694,103.77276],[1.29685,103.7727],[1.29674,103.77263],[1.2967,103.7726],[1.29664,103.77255],[1.29662,103.77252],[1.29659,103.77249],[1.29653,103.77243],[1.29651,103.77241],[1.29645,103.77235],[1.29643,103.77232],[1.29641,103.7723],[1.29635,103.7722],[1.29629,103.772],[1.29625,103.77183],[1.29624,103.77171],[1.29624,103.77158],[1.29625,103.77143],[1.29627,103.77106],[1.29627,103.77101],[1.29627,103.77091],[1.2962,103.7709],[1.29615,103.7709],[1.29605,103.77089],[1.29588,103.77087],[1.29569,103.7708],[1.29551,103.77073],[1.29535,103.77065],[1.29518,103.7706],[1.29509,103.77058],[1.29506,103.77057],[1.29497,103.77056],[1.29496,103.77056],[1.29479,103.77055],[1.29459,103.77057],[1.29454,103.77059],[1.29445,103.77061],[1.29434,103.77065],[1.29423,103.77069],[1.29417,103.77071],[1.29411,103.77075],[1.2939,103.77091],[1.29379,103.77102],[1.2937,103.77115],[1.29362,103.77128],[1.29355,103.77143],[1.29354,103.77146],[1.2935,103.7716],[1.29348,103.77176],[1.29345,103.77196],[1.29343,103.77211],[1.29341,103.77218],[1.29337,103.77235],[1.29334,103.77247],[1.29329,103.77258],[1.29324,103.7727],[1.29318,103.7728],[1.29308,103.77298],[1.29295,103.77317],[1.29268,103.77348],[1.2926,103.77355],[1.29256,103.77359],[1.29241,103.77376],[1.29234,103.77392],[1.2923,103.77404],[1.29229,103.77407],[1.29222,103.77423],[1.29221,103.77425],[1.29216,103.77441],[1.29215,103.77444],[1.29232,103.77456],[1.29248,103.77467],[1.29281,103.77492],[1.29288,103.77497],[1.2931,103.7751],[1.2932,103.77513],[1.29324,103.77514],[1.29333,103.77517],[1.29342,103.77519],[1.29355,103.77523],[1.29363,103.77526],[1.29368,103.77533],[1.2937,103.77538],[1.29371,103.7755],[1.29384,103.77547],[1.29387,103.77546],[1.29443,103.77522]],"D2":[[1.29443,103.77522],[1.29387,103.77546],[1.29384,103.77547],[1.29371,103.7755],[1.29372,103.77555],[1.29373,103.77582],[1.29374,103.77597],[1.29374,103.77602],[1.29372,103.77615],[1.29374,103.77645],[1.29377,103.77672],[1.29377,103.7768],[1.29377,103.77684],[1.29376,103.77687],[1.29356,103.77718],[1.29351,103.77725],[1.29314,103.7778],[1.29309,103.7779],[1.29305,103.77801],[1.29301,103.77813],[1.29298,103.77827],[1.29296,103.77862],[1.29294,103.77872],[1.29292,103.77885],[1.29289,103.77894],[1.29287,103.77897],[1.29284,103.77904],[1.29278,103.77914],[1.29265,103.77932],[1.29255,103.77945],[1.29236,103.77972],[1.29233,103.77976],[1.29228,103.77983],[1.29226,103.7799],[1.29219,103.78009],[1.29216,103.78015],[1.29216,103.78015],[1.29212,103.7802],[1.29207,103.78024],[1.29201,103.78028],[1.29195,103.78031],[1.29188,103.78034],[1.29177,103.78036],[1.29175,103.78036],[1.29171,103.78037],[1.29164,103.78039],[1.2915,103.78044],[1.29142,103.78049],[1.2914,103.7805],[1.29129,103.78059],[1.29122,103.7807],[1.29118,103.78075],[1.29114,103.78085],[1.29112,103.78099],[1.29113,103.78111],[1.29116,103.78132],[1.29118,103.78145],[1.29127,103.7817],[1.29146,103.78211],[1.29164,103.78251],[1.29181,103.78287],[1.29196,103.78318],[1.29182,103.78328],[1.29164,103.78348],[1.2916,103.78353],[1.29167,103.78361],[1.29189,103.78385],[1.29212,103.78409],[1.29216,103.78413],[1.29221,103.78418],[1.29225,103.78423],[1.29226,103.78423],[1.29244,103.78443],[1.29279,103.78478],[1.29289,103.78487],[1.29302,103.78499],[1.29316,103.78504],[1.29323,103.78505],[1.29327,103.78506],[1.29332,103.78506],[1.29339,103.78505],[1.29349,103.78502],[1.29368,103.78494],[1.29371,103.78494],[1.29385,103.78492],[1.29407,103.7849],[1.2941,103.7849],[1.29415,103.78489],[1.29419,103.78488],[1.29423,103.78486],[1.29427,103.78484],[1.29449,103.7847],[1.29466,103.78458],[1.29473,103.78453],[1.29484,103.78445],[1.29503,103.78433],[1.29519,103.78423],[1.29526,103.78419],[1.29536,103.78413],[1.29537,103.78409],[1.29539,103.78404],[1.29543,103.78401],[1.29548,103.784],[1.29553,103.78401],[1.29596,103.78377],[1.29604,103.78371],[1.29607,103.78368],[1.29615,103.78363],[1.29623,103.78357],[1.29636,103.78345],[1.29645,103.78336],[1.2965,103.78331],[1.29664,103.78312],[1.29675,103.78294],[1.29677,103.7829],[1.29679,103.78289],[1.2969,103.78271],[1.29691,103.78267],[1.29692,103.78262],[1.29693,103.78252],[1.29693,103.78243],[1.29694,103.78237],[1.29696,103.78221],[1.29702,103.78208],[1.29717,103.78186],[1.2973,103.78168],[1.29734,103.78159],[1.29738,103.78152],[1.29738,103.78151],[1.29742,103.7814],[1.29744,103.78125],[1.29744,103.78121],[1.29744,103.78109],[1.29744,103.781],[1.29744,103.78094],[1.29743,103.78087],[1.29743,103.7808],[1.29742,103.78076],[1.29742,103.78072],[1.29741,103.78065],[1.29741,103.78057],[1.29741,103.78049],[1.29742,103.78044],[1.29743,103.78039],[1.29741,103.7803],[1.29737,103.78014],[1.29732,103.77999],[1.29726,103.77987],[1.29725,103.77984],[1.2972,103.7797],[1.29716,103.77958],[1.29713,103.77945],[1.29713,103.77938],[1.29713,103.77924],[1.29713,103.77909],[1.29718,103.77892],[1.29721,103.77885],[1.29727,103.77864],[1.29733,103.7785],[1.29736,103.77841],[1.29741,103.77827],[1.29753,103.77793],[1.29763,103.77768],[1.29768,103.7776],[1.29771,103.77754],[1.29776,103.77748],[1.29787,103.77733],[1.29797,103.7772],[1.29809,103.77706],[1.29828,103.77687],[1.29848,103.77673],[1.29866,103.77658],[1.29872,103.77649],[1.29879,103.77637],[1.29885,103.7762],[1.29888,103.77611],[1.29888,103.77602],[1.29888,103.77596],[1.29888,103.77593],[1.29885,103.77576],[1.29884,103.77561],[1.29884,103.77559],[1.29886,103.77542],[1.29886,103.7754],[1.2989,103.77525],[1.29907,103.77497],[1.29916,103.77487],[1.2992,103.77482],[1.29921,103.77474],[1.29924,103.77467],[1.29926,103.77462],[1.29923,103.77454],[1.29925,103.77448],[1.2993,103.77444],[1.29935,103.77442],[1.29947,103.77444],[1.29957,103.77448],[1.29961,103.77451],[1.29971,103.77452],[1.2998,103.77452],[1.29991,103.77452],[1.29997,103.77451],[1.30007,103.77449],[1.30018,103.77445],[1.30034,103.77437],[1.30046,103.77431],[1.3005,103.77425],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30064,103.77403],[1.30067,103.77398],[1.30076,103.77382],[1.30083,103.7737],[1.3009,103.77358],[1.30096,103.77343],[1.30098,103.77338],[1.30102,103.77323],[1.30103,103.77314],[1.30111,103.77314],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30104,103.77367],[1.30103,103.77368],[1.301,103.77377],[1.30095,103.77385],[1.30083,103.77404],[1.3008,103.77409],[1.30078,103.77414],[1.30075,103.77418],[1.30076,103.7742],[1.30077,103.77421],[1.30079,103.77424],[1.30086,103.77432],[1.30089,103.77437],[1.3009,103.77439],[1.30097,103.77443],[1.30111,103.77447],[1.30132,103.77448],[1.30145,103.77446],[1.30164,103.77439],[1.30172,103.77434],[1.30232,103.77406],[1.30257,103.77398],[1.30277,103.77395],[1.30289,103.77396],[1.30303,103.77399],[1.30316,103.77405],[1.30323,103.7741],[1.30329,103.77416],[1.30336,103.77423],[1.30343,103.77433],[1.3035,103.77442],[1.30358,103.77454],[1.30364,103.77466],[1.30368,103.77479],[1.30369,103.77503],[1.30364,103.77527],[1.30366,103.77543],[1.30368,103.77548],[1.30369,103.77553],[1.30372,103.77552],[1.30375,103.77551],[1.30378,103.77552],[1.30381,103.77553],[1.30383,103.77555],[1.30384,103.77558],[1.30385,103.77561],[1.30384,103.77564],[1.30383,103.77566],[1.30382,103.77568],[1.30379,103.7757],[1.30377,103.77571],[1.30375,103.77571],[1.30372,103.7757],[1.3037,103.77569],[1.30368,103.77567],[1.30366,103.77565],[1.30365,103.77562],[1.30366,103.77559],[1.30367,103.77556],[1.30369,103.77553],[1.30368,103.77548],[1.30366,103.77543],[1.30364,103.77527],[1.30363,103.77515],[1.30357,103.77503],[1.30355,103.77499],[1.30354,103.77495],[1.30352,103.77486],[1.3035,103.77477],[1.30349,103.77468],[1.30346,103.77457],[1.30342,103.77441],[1.30338,103.77432],[1.30336,103.77423],[1.30329,103.77416],[1.30323,103.7741],[1.30316,103.77405],[1.30303,103.77399],[1.30289,103.77396],[1.30277,103.77395],[1.30257,103.77398],[1.30232,103.77406],[1.30172,103.77434],[1.30164,103.77439],[1.30145,103.77446],[1.30132,103.77448],[1.30111,103.77447],[1.30097,103.77443],[1.3009,103.77439],[1.30089,103.77437],[1.30084,103.77437],[1.30075,103.77433],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.3006,103.77434],[1.30055,103.77437],[1.30046,103.77443],[1.30035,103.7745],[1.30022,103.77456],[1.30008,103.77462],[1.29996,103.77464],[1.29986,103.77465],[1.29968,103.77465],[1.29963,103.77466],[1.29957,103.77467],[1.29953,103.77468],[1.29949,103.77469],[1.29941,103.7747],[1.29928,103.77479],[1.29923,103.77481],[1.2992,103.77482],[1.29916,103.77487],[1.29907,103.77497],[1.2989,103.77525],[1.29886,103.7754],[1.29886,103.77542],[1.29884,103.77559],[1.29885,103.77576],[1.29888,103.77593],[1.29888,103.77596],[1.29888,103.77602],[1.29888,103.7761],[1.29888,103.77611],[1.29885,103.7762],[1.29879,103.77637],[1.29872,103.77649],[1.29866,103.77658],[1.29848,103.77673],[1.29828,103.77687],[1.29809,103.77706],[1.29797,103.7772],[1.29787,103.77733],[1.29776,103.77748],[1.29771,103.77754],[1.29768,103.7776],[1.29763,103.77768],[1.29753,103.77793],[1.29748,103.77805],[1.29741,103.77827],[1.29736,103.77841],[1.29733,103.7785],[1.29727,103.77864],[1.29718,103.77892],[1.29713,103.77909],[1.29713,103.77924],[1.29713,103.77938],[1.29713,103.77945],[1.29716,103.77958],[1.2972,103.7797],[1.29725,103.77984],[1.29726,103.77987],[1.29732,103.77999],[1.29737,103.78014],[1.29741,103.7803],[1.29743,103.78039],[1.29744,103.78043],[1.29746,103.78051],[1.29749,103.78068],[1.29749,103.78073],[1.29751,103.78101],[1.2975,103.78121],[1.29749,103.78132],[1.29747,103.78142],[1.29744,103.78155],[1.29739,103.78164],[1.29731,103.78176],[1.29724,103.78185],[1.29716,103.78197],[1.2971,103.78207],[1.29704,103.78223],[1.29703,103.78226],[1.29702,103.78237],[1.29701,103.78239],[1.297,103.78244],[1.29699,103.78251],[1.29699,103.78253],[1.29699,103.78261],[1.29698,103.78271],[1.29697,103.78275],[1.29696,103.78286],[1.29692,103.78293],[1.29693,103.78297],[1.29692,103.783],[1.2969,103.78303],[1.29688,103.78305],[1.29686,103.78305],[1.29683,103.78306],[1.29667,103.78323],[1.29657,103.78336],[1.29647,103.78347],[1.29636,103.78357],[1.29632,103.78362],[1.29627,103.78366],[1.29619,103.78373],[1.29607,103.78381],[1.29587,103.78392],[1.29571,103.78405],[1.2956,103.78414],[1.29559,103.78418],[1.29557,103.78421],[1.29553,103.78423],[1.29549,103.78424],[1.29545,103.78424],[1.29536,103.78428],[1.29496,103.78454],[1.29495,103.78455],[1.29457,103.78484],[1.29453,103.78486],[1.29439,103.78493],[1.2942,103.785],[1.29409,103.78501],[1.29399,103.78502],[1.29389,103.78502],[1.29377,103.78503],[1.29367,103.78504],[1.29358,103.78507],[1.29356,103.78508],[1.29354,103.78509],[1.29349,103.78513],[1.29339,103.78522],[1.29334,103.78527],[1.29324,103.78537],[1.29318,103.78531],[1.29313,103.78526],[1.29286,103.785],[1.29237,103.7845],[1.29229,103.78443],[1.29213,103.78425],[1.29209,103.7842],[1.29205,103.78415],[1.29188,103.78398],[1.2916,103.78367],[1.29153,103.7836],[1.2916,103.78353],[1.29164,103.78348],[1.29182,103.78328],[1.29196,103.78318],[1.29181,103.78287],[1.29164,103.78251],[1.29146,103.78211],[1.29127,103.7817],[1.29118,103.78145],[1.29116,103.78145],[1.29114,103.78145],[1.2911,103.78143],[1.29108,103.78139],[1.29105,103.78133],[1.29104,103.7813],[1.29102,103.78124],[1.291,103.78121],[1.291,103.78118],[1.291,103.78107],[1.29101,103.78105],[1.2911,103.7807],[1.29114,103.78073],[1.29118,103.78075],[1.29122,103.7807],[1.29129,103.78059],[1.2914,103.7805],[1.29142,103.78049],[1.2915,103.78044],[1.29164,103.78039],[1.29171,103.78037],[1.29177,103.78036],[1.29188,103.78034],[1.29195,103.78031],[1.29201,103.78028],[1.29207,103.78024],[1.29212,103.7802],[1.29216,103.78015],[1.29216,103.78015],[1.29219,103.78009],[1.29226,103.7799],[1.29228,103.77983],[1.29233,103.77976],[1.29236,103.77972],[1.29255,103.77945],[1.29265,103.77932],[1.29278,103.77914],[1.29284,103.77904],[1.29287,103.77897],[1.29289,103.77894],[1.29292,103.77885],[1.29294,103.77872],[1.29296,103.77862],[1.29298,103.77827],[1.29301,103.77813],[1.29305,103.77801],[1.29309,103.7779],[1.29314,103.7778],[1.29351,103.77725],[1.29356,103.77718],[1.29371,103.77694],[1.29376,103.77687],[1.29377,103.77684],[1.29377,103.7768],[1.29374,103.77645],[1.29372,103.77615],[1.29374,103.77602],[1.29374,103.77597],[1.29373,103.77582],[1.29372,103.77555],[1.29371,103.7755],[1.29384,103.77547],[1.29387,103.77546],[1.29443,103.77522]],"K":[[1.29175,103.78036],[1.29171,103.78037],[1.29164,103.78039],[1.2915,103.78044],[1.29142,103.78049],[1.2914,103.7805],[1.29129,103.78059],[1.29122,103.7807],[1.29118,103.78075],[1.29114,103.78085],[1.29112,103.78099],[1.29113,103.78111],[1.29116,103.78132],[1.29118,103.78145],[1.29127,103.7817],[1.29146,103.78211],[1.29164,103.78251],[1.29181,103.78287],[1.29196,103.78318],[1.29182,103.78328],[1.29164,103.78348],[1.2916,103.78353],[1.29167,103.78361],[1.29189,103.78385],[1.29212,103.78409],[1.29216,103.78413],[1.29221,103.78418],[1.29225,103.78423],[1.29226,103.78423],[1.29244,103.78443],[1.29279,103.78478],[1.29289,103.78487],[1.29302,103.78499],[1.29316,103.78504],[1.29323,103.78505],[1.29327,103.78506],[1.29332,103.78506],[1.29339,103.78505],[1.29349,103.78502],[1.29368,103.78494],[1.29371,103.78494],[1.29385,103.78492],[1.29407,103.7849],[1.2941,103.7849],[1.29415,103.78489],[1.29419,103.78488],[1.29423,103.78486],[1.29427,103.78484],[1.29449,103.7847],[1.29466,103.78458],[1.29473,103.78453],[1.29485,103.78445],[1.29503,103.78433],[1.29519,103.78423],[1.29526,103.78419],[1.29536,103.78413],[1.29537,103.78409],[1.29539,103.78404],[1.29543,103.78401],[1.29548,103.784],[1.29553,103.78401],[1.29596,103.78377],[1.29604,103.78371],[1.29607,103.78368],[1.29615,103.78363],[1.29623,103.78357],[1.29636,103.78345],[1.29645,103.78336],[1.2965,103.78331],[1.29664,103.78312],[1.29675,103.78294],[1.29677,103.7829],[1.29679,103.78289],[1.2969,103.78271],[1.29691,103.78267],[1.29692,103.78262],[1.29693,103.78252],[1.29693,103.78243],[1.29694,103.78237],[1.29696,103.78221],[1.29702,103.78208],[1.29717,103.78186],[1.2973,103.78168],[1.29734,103.78159],[1.29738,103.78152],[1.29738,103.78151],[1.29742,103.7814],[1.29744,103.78125],[1.29744,103.78121],[1.29744,103.78109],[1.29744,103.781],[1.29744,103.78094],[1.29743,103.78087],[1.29743,103.7808],[1.29742,103.78076],[1.29742,103.78072],[1.29741,103.78065],[1.29741,103.78057],[1.29741,103.78049],[1.29742,103.78044],[1.29743,103.78039],[1.29741,103.7803],[1.29737,103.78014],[1.29732,103.77999],[1.29726,103.77987],[1.29725,103.77984],[1.2972,103.7797],[1.29716,103.77958],[1.29713,103.77945],[1.29713,103.77938],[1.29713,103.77924],[1.29713,103.77909],[1.29718,103.77892],[1.29721,103.77885],[1.29727,103.77864],[1.29733,103.7785],[1.29736,103.77841],[1.29741,103.77827],[1.29753,103.77793],[1.29763,103.77768],[1.29768,103.7776],[1.29771,103.77754],[1.29776,103.77748],[1.29787,103.77733],[1.29797,103.7772],[1.29809,103.77706],[1.29828,103.77687],[1.29848,103.77673],[1.29866,103.77658],[1.29872,103.77649],[1.29879,103.77637],[1.29885,103.7762],[1.29888,103.77611],[1.29888,103.77602],[1.29888,103.77596],[1.29888,103.77593],[1.29885,103.77576],[1.29884,103.77561],[1.29884,103.77559],[1.29886,103.77542],[1.29886,103.7754],[1.2989,103.77525],[1.29907,103.77497],[1.29916,103.77487],[1.2992,103.77482],[1.29921,103.77474],[1.29924,103.77467],[1.29926,103.77462],[1.29923,103.77454],[1.2992,103.77451],[1.29915,103.77443],[1.29907,103.77439],[1.29893,103.7743],[1.29889,103.77428],[1.2988,103.77423],[1.29869,103.77415],[1.29848,103.77398],[1.29835,103.77385],[1.29824,103.7737],[1.29816,103.77357],[1.29796,103.77326],[1.29791,103.77321],[1.29786,103.77316],[1.29776,103.7731],[1.29769,103.77306],[1.29755,103.77301],[1.29733,103.77293],[1.29712,103.77285],[1.29706,103.77281],[1.29694,103.77276],[1.29685,103.7727],[1.29674,103.77263],[1.2967,103.7726],[1.29664,103.77255],[1.29662,103.77252],[1.29661,103.77251],[1.29653,103.77243],[1.29651,103.77241],[1.29645,103.77235],[1.29643,103.77232],[1.29641,103.7723],[1.29635,103.7722],[1.29629,103.772],[1.29625,103.77183],[1.29624,103.77171],[1.29624,103.77158],[1.29625,103.77143],[1.29627,103.77106],[1.29627,103.77101],[1.29627,103.77091],[1.29626,103.77068],[1.29625,103.7706],[1.29622,103.77041],[1.2962,103.77034],[1.29612,103.77001],[1.29609,103.76991],[1.29605,103.76977],[1.29605,103.76976],[1.29605,103.76974],[1.29605,103.76957],[1.29615,103.76957],[1.29621,103.76957],[1.2978,103.76967],[1.29787,103.76967],[1.29795,103.76967],[1.29816,103.76969],[1.2993,103.76975],[1.29962,103.76977],[1.2998,103.76978],[1.3002,103.76984],[1.30059,103.76994],[1.30063,103.76995],[1.30073,103.76999],[1.30074,103.77],[1.30084,103.77004],[1.30098,103.77011],[1.30123,103.77022],[1.30145,103.77033],[1.30156,103.77038],[1.30159,103.77033],[1.30163,103.77026],[1.30173,103.77003],[1.30179,103.76997],[1.30181,103.77005],[1.30175,103.77021],[1.30169,103.77039],[1.30167,103.77043],[1.30162,103.77056],[1.30158,103.77064],[1.30149,103.77086],[1.30129,103.77139],[1.30123,103.77156],[1.3012,103.77165],[1.30117,103.77174],[1.30113,103.77187],[1.30111,103.77199],[1.30109,103.77214],[1.30109,103.77234],[1.3011,103.77237],[1.30112,103.77252],[1.30116,103.77271],[1.30119,103.77288],[1.30119,103.7729],[1.3012,103.77303],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30104,103.77367],[1.30103,103.77368],[1.301,103.77377],[1.30095,103.77385],[1.30083,103.77404],[1.3008,103.77409],[1.30078,103.77414],[1.30075,103.77418],[1.30076,103.7742],[1.30076,103.77422],[1.30075,103.77424],[1.30074,103.77427],[1.30072,103.77429],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.3006,103.77434],[1.30055,103.77437],[1.30046,103.77443],[1.30035,103.7745],[1.30022,103.77456],[1.30008,103.77462],[1.29996,103.77464],[1.29986,103.77465],[1.29968,103.77465],[1.29963,103.77466],[1.29957,103.77467],[1.29953,103.77468],[1.29949,103.77469],[1.29941,103.7747],[1.29928,103.77479],[1.29923,103.77481],[1.2992,103.77482],[1.29916,103.77487],[1.29907,103.77497],[1.2989,103.77525],[1.29886,103.7754],[1.29886,103.77542],[1.29884,103.77559],[1.29885,103.77576],[1.29888,103.77593],[1.29888,103.77596],[1.29888,103.77602],[1.29888,103.7761],[1.29888,103.77611],[1.29885,103.7762],[1.29879,103.77637],[1.29872,103.77649],[1.29866,103.77658],[1.29848,103.77673],[1.29828,103.77687],[1.29809,103.77706],[1.29797,103.7772],[1.29787,103.77733],[1.29776,103.77748],[1.29771,103.77754],[1.29768,103.7776],[1.29763,103.77768],[1.29753,103.77793],[1.29748,103.77805],[1.29741,103.77827],[1.29736,103.77841],[1.29733,103.7785],[1.29727,103.77864],[1.29718,103.77892],[1.29713,103.77909],[1.29713,103.77924],[1.29713,103.77938],[1.29713,103.77945],[1.29716,103.77958],[1.2972,103.7797],[1.29725,103.77984],[1.29726,103.77987],[1.29732,103.77999],[1.29737,103.78014],[1.29741,103.7803],[1.29743,103.78039],[1.29744,103.78043],[1.29746,103.78051],[1.29749,103.78068],[1.29749,103.78073],[1.29751,103.78101],[1.2975,103.78121],[1.29749,103.78132],[1.29747,103.78142],[1.29744,103.78155],[1.29739,103.78164],[1.29731,103.78176],[1.29724,103.78185],[1.29716,103.78197],[1.2971,103.78207],[1.29704,103.78223],[1.29703,103.78226],[1.29702,103.78237],[1.29701,103.78239],[1.297,103.78244],[1.29699,103.78251],[1.29699,103.78253],[1.29699,103.78261],[1.29698,103.78271],[1.29697,103.78275],[1.29696,103.78286],[1.29692,103.78293],[1.29693,103.78297],[1.29692,103.783],[1.2969,103.78303],[1.29688,103.78305],[1.29686,103.78305],[1.29683,103.78306],[1.29667,103.78323],[1.29657,103.78336],[1.29647,103.78347],[1.29636,103.78357],[1.29632,103.78362],[1.29627,103.78366],[1.29619,103.78373],[1.29607,103.78381],[1.29587,103.78392],[1.29571,103.78405],[1.2956,103.78414],[1.29559,103.78418],[1.29557,103.78421],[1.29553,103.78423],[1.29549,103.78424],[1.29545,103.78424],[1.29536,103.78428],[1.29496,103.78454],[1.29495,103.78455],[1.29457,103.78484],[1.29453,103.78486],[1.29439,103.78493],[1.2942,103.785],[1.29409,103.78501],[1.29399,103.78502],[1.29389,103.78502],[1.29377,103.78503],[1.29367,103.78504],[1.29358,103.78507],[1.29356,103.78508],[1.29354,103.78509],[1.29349,103.78513],[1.29339,103.78522],[1.29334,103.78527],[1.29324,103.78537],[1.29318,103.78531],[1.29313,103.78526],[1.29286,103.785],[1.29237,103.7845],[1.29229,103.78443],[1.29213,103.78425],[1.29209,103.7842],[1.29205,103.78415],[1.29188,103.78398],[1.2916,103.78367],[1.29153,103.7836],[1.2916,103.78353],[1.29164,103.78348],[1.29182,103.78328],[1.29196,103.78318],[1.29181,103.78287],[1.29164,103.78251],[1.29146,103.78211],[1.29127,103.7817],[1.29118,103.78145],[1.29116,103.78145],[1.29114,103.78145],[1.2911,103.78143],[1.29108,103.78139],[1.29105,103.78133],[1.29104,103.7813],[1.29102,103.78124],[1.291,103.78121],[1.291,103.78115]],"R1":[[1.30179,103.76997],[1.30181,103.77005],[1.30175,103.77021],[1.30169,103.77039],[1.30167,103.77043],[1.30162,103.77056],[1.30158,103.77064],[1.30149,103.77086],[1.30129,103.77139],[1.30123,103.77156],[1.3012,103.77165],[1.30117,103.77174],[1.30113,103.77187],[1.30111,103.77199],[1.30109,103.77214],[1.30109,103.77234],[1.3011,103.77237],[1.30112,103.77252],[1.30116,103.77271],[1.30119,103.77288],[1.30119,103.7729],[1.3012,103.77303],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30105,103.77365],[1.30103,103.77368],[1.301,103.77377],[1.30095,103.77385],[1.30083,103.77404],[1.3008,103.77409],[1.30078,103.77414],[1.30075,103.77418],[1.30076,103.7742],[1.30077,103.77421],[1.30079,103.77424],[1.30086,103.77432],[1.30089,103.77437],[1.3009,103.77439],[1.30097,103.77443],[1.30111,103.77447],[1.30132,103.77448],[1.30145,103.77446],[1.30164,103.77439],[1.30172,103.77434],[1.30232,103.77406],[1.30257,103.77398],[1.30277,103.77395],[1.30289,103.77396],[1.30303,103.77399],[1.30316,103.77405],[1.30323,103.7741],[1.30329,103.77416],[1.30336,103.77423],[1.3035,103.77442],[1.30358,103.77454],[1.30364,103.77466],[1.30366,103.77472],[1.30368,103.77479],[1.30369,103.77503],[1.30364,103.77527],[1.30366,103.77543],[1.30368,103.77548],[1.30369,103.77553],[1.30372,103.77552],[1.30375,103.77551],[1.30378,103.77552],[1.30381,103.77553],[1.30383,103.77555],[1.30384,103.77558],[1.30385,103.77561],[1.30384,103.77564],[1.30383,103.77566],[1.30382,103.77568],[1.30379,103.7757],[1.30377,103.77571],[1.30375,103.77571],[1.30372,103.7757],[1.3037,103.77569],[1.30368,103.77567],[1.30366,103.77565],[1.30365,103.77562],[1.30366,103.77559],[1.30367,103.77556],[1.30369,103.77553],[1.30368,103.77548],[1.30366,103.77543],[1.30364,103.77527],[1.30363,103.77515],[1.30357,103.77503],[1.30355,103.77499],[1.30354,103.77495],[1.30352,103.77486],[1.3035,103.77477],[1.30349,103.77468],[1.30346,103.77457],[1.30342,103.77441],[1.30338,103.77432],[1.30336,103.77423],[1.30329,103.77416],[1.30323,103.7741],[1.30316,103.77405],[1.30303,103.77399],[1.30289,103.77396],[1.30277,103.77395],[1.30257,103.77398],[1.30232,103.77406],[1.30172,103.77434],[1.30164,103.77439],[1.30145,103.77446],[1.30132,103.77448],[1.30111,103.77447],[1.30097,103.77443],[1.3009,103.77439],[1.30089,103.77437],[1.30084,103.77437],[1.30075,103.77433],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.3006,103.77434],[1.30055,103.77437],[1.30046,103.77443],[1.30035,103.7745],[1.30022,103.77456],[1.30008,103.77462],[1.29996,103.77464],[1.29986,103.77465],[1.29968,103.77465],[1.29963,103.77466],[1.29957,103.77467],[1.29953,103.77468],[1.29949,103.77469],[1.29941,103.7747],[1.29935,103.7747],[1.2993,103.77467],[1.29926,103.77462],[1.29923,103.77454],[1.2992,103.77451],[1.29915,103.77443],[1.29907,103.77439],[1.29889,103.77428],[1.29889,103.77428],[1.2988,103.77423],[1.29869,103.77415],[1.29848,103.77398],[1.29835,103.77385],[1.29824,103.7737],[1.29816,103.77357],[1.29796,103.77326],[1.29791,103.77321],[1.29786,103.77316],[1.29776,103.7731],[1.29769,103.77306],[1.29755,103.77301],[1.29733,103.77293],[1.29712,103.77285],[1.29706,103.77281],[1.29694,103.77276],[1.29685,103.7727],[1.29674,103.77263],[1.2967,103.7726],[1.29664,103.77255],[1.29662,103.77252],[1.29653,103.77243],[1.29651,103.77241],[1.29645,103.77235],[1.29643,103.77232],[1.29641,103.7723],[1.29635,103.7722],[1.29634,103.77215],[1.29629,103.772],[1.29625,103.77183],[1.29624,103.77171],[1.29624,103.77158],[1.29625,103.77143],[1.29627,103.77106],[1.29627,103.77101],[1.29627,103.77091],[1.2962,103.7709],[1.29615,103.7709],[1.29605,103.77089],[1.29588,103.77087],[1.29569,103.7708],[1.29551,103.77073],[1.29535,103.77065],[1.29518,103.7706],[1.29509,103.77058],[1.29506,103.77057],[1.29497,103.77056],[1.29496,103.77056],[1.29482,103.77055],[1.29479,103.77055],[1.29459,103.77057],[1.29445,103.77061],[1.29434,103.77065],[1.29423,103.77069],[1.29417,103.77071],[1.29411,103.77075],[1.2939,103.77091],[1.29379,103.77102],[1.2937,103.77115],[1.29362,103.77128],[1.29355,103.77143],[1.2935,103.7716],[1.29348,103.77176],[1.29347,103.77178],[1.29345,103.77196],[1.29343,103.77211],[1.29341,103.77218],[1.29337,103.77235],[1.29334,103.77247],[1.29329,103.77258],[1.29324,103.7727],[1.29318,103.7728],[1.29308,103.77298],[1.29295,103.77317],[1.29268,103.77348],[1.2926,103.77355],[1.29256,103.77359],[1.29241,103.77376],[1.29234,103.77392],[1.2923,103.77404],[1.29229,103.77407],[1.29222,103.77423],[1.29221,103.77425],[1.29216,103.77441],[1.29215,103.77444],[1.29232,103.77456],[1.29248,103.77467],[1.29281,103.77492],[1.29288,103.77497],[1.2931,103.7751],[1.29324,103.77514],[1.29333,103.77517],[1.29336,103.77518],[1.29342,103.77519],[1.29355,103.77523],[1.29363,103.77526],[1.29368,103.77533],[1.2937,103.77538],[1.29371,103.7755],[1.29372,103.77555],[1.29373,103.77582],[1.29374,103.77597],[1.29374,103.77602],[1.29372,103.77615],[1.29374,103.77645],[1.29377,103.7768],[1.29377,103.77684],[1.29376,103.77687],[1.29356,103.77718],[1.29351,103.77725],[1.29314,103.7778],[1.29309,103.7779],[1.29305,103.77801],[1.29301,103.77813],[1.29298,103.77827],[1.29296,103.77862],[1.29294,103.77872],[1.29292,103.77885],[1.29289,103.77894],[1.29287,103.77897],[1.29284,103.77904],[1.29278,103.77914],[1.29265,103.77932],[1.29255,103.77945],[1.29236,103.77972],[1.29233,103.77976],[1.29228,103.77983],[1.29226,103.7799],[1.29219,103.78009],[1.29216,103.78015],[1.29216,103.78015],[1.29212,103.7802],[1.29207,103.78024],[1.29201,103.78028],[1.29195,103.78031],[1.29188,103.78034],[1.29179,103.78036]],"R2":[[1.29179,103.78036],[1.29188,103.78034],[1.29195,103.78031],[1.29201,103.78028],[1.29207,103.78024],[1.29212,103.7802],[1.29216,103.78015],[1.29216,103.78015],[1.29219,103.78009],[1.29226,103.7799],[1.29228,103.77983],[1.29233,103.77976],[1.29236,103.77972],[1.29255,103.77945],[1.29265,103.77932],[1.29278,103.77914],[1.29284,103.77904],[1.29287,103.77897],[1.29289,103.77894],[1.29292,103.77885],[1.29294,103.77872],[1.29296,103.77862],[1.29298,103.77827],[1.29301,103.77813],[1.29305,103.77801],[1.29309,103.7779],[1.29314,103.7778],[1.29351,103.77725],[1.29356,103.77718],[1.29376,103.77687],[1.29377,103.77684],[1.29377,103.7768],[1.29374,103.77645],[1.29372,103.77615],[1.29374,103.77602],[1.29374,103.77597],[1.29373,103.77582],[1.29372,103.77555],[1.29371,103.7755],[1.2937,103.77538],[1.29368,103.77533],[1.29363,103.77526],[1.29355,103.77523],[1.29342,103.77519],[1.29333,103.77517],[1.29324,103.77514],[1.2931,103.7751],[1.29299,103.77504],[1.29288,103.77497],[1.29281,103.77492],[1.29248,103.77467],[1.29232,103.77456],[1.29215,103.77444],[1.29216,103.77441],[1.29221,103.77425],[1.29219,103.77411],[1.29217,103.77406],[1.29214,103.77402],[1.292,103.77391],[1.29215,103.77386],[1.29229,103.77381],[1.29241,103.77376],[1.29256,103.77359],[1.2926,103.77355],[1.29268,103.77348],[1.29295,103.77317],[1.29308,103.77298],[1.29318,103.7728],[1.29324,103.7727],[1.29329,103.77258],[1.29334,103.77247],[1.29334,103.77245],[1.29337,103.77235],[1.29341,103.77218],[1.29343,103.77211],[1.29345,103.77196],[1.29348,103.77176],[1.2935,103.7716],[1.29355,103.77143],[1.29362,103.77128],[1.2937,103.77115],[1.29379,103.77102],[1.2939,103.77091],[1.29411,103.77075],[1.29417,103.77071],[1.29423,103.77069],[1.29434,103.77065],[1.29445,103.77061],[1.29459,103.77057],[1.29479,103.77055],[1.29496,103.77056],[1.29497,103.77056],[1.29506,103.77057],[1.29509,103.77058],[1.29518,103.7706],[1.29533,103.77065],[1.29535,103.77065],[1.29551,103.77073],[1.29569,103.7708],[1.29588,103.77087],[1.29605,103.77089],[1.29615,103.7709],[1.2962,103.7709],[1.29627,103.77091],[1.2964,103.77094],[1.2964,103.77101],[1.29639,103.77107],[1.29636,103.77161],[1.29637,103.77178],[1.2964,103.77195],[1.29644,103.77205],[1.29649,103.77214],[1.29656,103.77222],[1.29658,103.77225],[1.29662,103.77228],[1.29667,103.77232],[1.29672,103.77235],[1.29683,103.77243],[1.29698,103.77239],[1.29702,103.77239],[1.29709,103.77238],[1.29714,103.77238],[1.29717,103.7724],[1.2972,103.77241],[1.29723,103.77242],[1.29727,103.77244],[1.29717,103.77267],[1.29727,103.77244],[1.29723,103.77242],[1.2972,103.77241],[1.29717,103.7724],[1.29714,103.77238],[1.29709,103.77238],[1.29702,103.77239],[1.29701,103.77242],[1.2969,103.7725],[1.29697,103.77257],[1.2971,103.77267],[1.29726,103.77279],[1.29743,103.7729],[1.29759,103.77296],[1.29771,103.773],[1.29779,103.77303],[1.29789,103.7731],[1.298,103.7732],[1.29819,103.77346],[1.29833,103.77368],[1.29845,103.77384],[1.2986,103.77398],[1.2987,103.77405],[1.29882,103.77414],[1.29893,103.77421],[1.29918,103.77435],[1.29928,103.77439],[1.29935,103.77442],[1.29947,103.77444],[1.29957,103.77448],[1.29961,103.77451],[1.29971,103.77452],[1.2998,103.77452],[1.29991,103.77452],[1.29997,103.77451],[1.30007,103.77449],[1.30018,103.77445],[1.30034,103.77437],[1.30046,103.77431],[1.3005,103.77425],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30063,103.77411],[1.30065,103.77411],[1.30068,103.77411],[1.3007,103.77412],[1.30072,103.77414],[1.30074,103.77415],[1.30075,103.77418],[1.30076,103.7742],[1.30077,103.77421],[1.30079,103.77424],[1.30086,103.77432],[1.30089,103.77437],[1.3009,103.77439],[1.30097,103.77443],[1.30111,103.77447],[1.30132,103.77448],[1.30145,103.77446],[1.30164,103.77439],[1.30172,103.77434],[1.30232,103.77406],[1.30257,103.77398],[1.30277,103.77395],[1.30289,103.77396],[1.30303,103.77399],[1.30316,103.77405],[1.30323,103.7741],[1.30329,103.77416],[1.30336,103.77423],[1.3035,103.77442],[1.30358,103.77454],[1.30364,103.77466],[1.30367,103.77478],[1.30368,103.77479],[1.30369,103.77503],[1.30364,103.77527],[1.30366,103.77543],[1.30368,103.77548],[1.30369,103.77553],[1.30372,103.77552],[1.30375,103.77551],[1.30378,103.77552],[1.30381,103.77553],[1.30383,103.77555],[1.30384,103.77558],[1.30385,103.77561],[1.30384,103.77564],[1.30383,103.77566],[1.30382,103.77568],[1.30379,103.7757],[1.30377,103.77571],[1.30375,103.77571],[1.30372,103.7757],[1.3037,103.77569],[1.30368,103.77567],[1.30366,103.77565],[1.30365,103.77562],[1.30366,103.77559],[1.30367,103.77556],[1.30369,103.77553],[1.30368,103.77548],[1.30366,103.77543],[1.30364,103.77527],[1.30363,103.77515],[1.30357,103.77503],[1.30355,103.77499],[1.30354,103.77495],[1.30352,103.77486],[1.3035,103.77477],[1.30349,103.77468],[1.30346,103.77457],[1.30342,103.77441],[1.30338,103.77432],[1.30336,103.77423],[1.30329,103.77416],[1.30323,103.7741],[1.30316,103.77405],[1.30303,103.77399],[1.30289,103.77396],[1.30277,103.77395],[1.30257,103.77398],[1.30232,103.77406],[1.30172,103.77434],[1.30164,103.77439],[1.30145,103.77446],[1.30132,103.77448],[1.30111,103.77447],[1.30097,103.77443],[1.3009,103.77439],[1.30089,103.77437],[1.30084,103.77437],[1.30075,103.77433],[1.3007,103.77431],[1.30066,103.77432],[1.30065,103.77432],[1.30063,103.77432],[1.3006,103.77431],[1.30058,103.77429],[1.30056,103.77427],[1.30055,103.77424],[1.30054,103.77421],[1.30055,103.77418],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30064,103.77403],[1.30067,103.77398],[1.30076,103.77382],[1.30083,103.7737],[1.3009,103.77358],[1.30096,103.77343],[1.30098,103.77338],[1.30102,103.77323],[1.30103,103.77314],[1.30105,103.77288],[1.30102,103.77269],[1.30101,103.7726],[1.30099,103.77237],[1.30099,103.77222],[1.30101,103.77192],[1.30106,103.77173],[1.3011,103.7716],[1.30113,103.77152],[1.30119,103.77136],[1.3014,103.77081],[1.30147,103.77058],[1.3015,103.77051],[1.30156,103.77038],[1.30159,103.77033],[1.30163,103.77026],[1.30173,103.77003],[1.30179,103.76997]],"E":[[1.29443,103.77522],[1.29387,103.77546],[1.29384,103.77547],[1.29371,103.7755],[1.2937,103.77538],[1.29368,103.77533],[1.29363,103.77526],[1.29355,103.77523],[1.29342,103.77519],[1.29333,103.77517],[1.29324,103.77514],[1.2931,103.7751],[1.29288,103.77497],[1.29283,103.77494],[1.29281,103.77492],[1.29248,103.77467],[1.29232,103.77456],[1.29215,103.77444],[1.29216,103.77441],[1.29221,103.77425],[1.29219,103.77411],[1.29217,103.77406],[1.29214,103.77402],[1.292,103.77391],[1.29215,103.77386],[1.29229,103.77381],[1.29241,103.77376],[1.29256,103.77359],[1.2926,103.77355],[1.29268,103.77348],[1.29295,103.77317],[1.29308,103.77298],[1.29318,103.7728],[1.29324,103.7727],[1.29326,103.77264],[1.29329,103.77258],[1.29334,103.77247],[1.29337,103.77235],[1.29341,103.77218],[1.29343,103.77211],[1.29345,103.77196],[1.29348,103.77176],[1.2935,103.7716],[1.29355,103.77143],[1.29362,103.77128],[1.2937,103.77115],[1.29379,103.77102],[1.2939,103.77091],[1.29411,103.77075],[1.29417,103.77071],[1.29423,103.77069],[1.29434,103.77065],[1.29445,103.77061],[1.29459,103.77057],[1.29479,103.77055],[1.29496,103.77056],[1.29497,103.77056],[1.29506,103.77057],[1.29509,103.77058],[1.29518,103.7706],[1.29533,103.77065],[1.29535,103.77065],[1.29551,103.77073],[1.29569,103.7708],[1.29588,103.77087],[1.29605,103.77089],[1.29615,103.7709],[1.2962,103.7709],[1.29627,103.77091],[1.2964,103.77094],[1.2964,103.77101],[1.29639,103.77107],[1.29636,103.77161],[1.29637,103.77178],[1.2964,103.77195],[1.29644,103.77205],[1.29649,103.77214],[1.29656,103.77222],[1.29658,103.77225],[1.29662,103.77228],[1.29667,103.77232],[1.29672,103.77235],[1.29683,103.77243],[1.29698,103.77239],[1.29702,103.77239],[1.29709,103.77238],[1.29714,103.77238],[1.29717,103.7724],[1.2972,103.77241],[1.29723,103.77242],[1.29727,103.77244],[1.29717,103.77267],[1.29727,103.77244],[1.29723,103.77242],[1.2972,103.77241],[1.29717,103.7724],[1.29714,103.77238],[1.29709,103.77238],[1.29702,103.77239],[1.29701,103.77242],[1.2969,103.7725],[1.29697,103.77257],[1.2971,103.77267],[1.29726,103.77279],[1.29743,103.7729],[1.29759,103.77296],[1.29771,103.773],[1.29779,103.77303],[1.29789,103.7731],[1.298,103.7732],[1.29819,103.77346],[1.29833,103.77368],[1.29845,103.77384],[1.2986,103.77398],[1.2987,103.77405],[1.29882,103.77414],[1.29887,103.77417],[1.29918,103.77435],[1.29928,103.77439],[1.29935,103.77442],[1.29947,103.77444],[1.29957,103.77448],[1.29961,103.77451],[1.29971,103.77452],[1.2998,103.77452],[1.29991,103.77452],[1.29997,103.77451],[1.30007,103.77449],[1.30018,103.77445],[1.30034,103.77437],[1.30046,103.77431],[1.3005,103.77425],[1.30056,103.77416],[1.30058,103.77413],[1.3006,103.77412],[1.30064,103.77403],[1.30067,103.77398],[1.30076,103.77382],[1.30083,103.7737],[1.3009,103.77358],[1.30096,103.77343],[1.30098,103.77338],[1.30102,103.77323],[1.30103,103.77314],[1.30111,103.77314],[1.30119,103.77314],[1.30119,103.77319],[1.30116,103.7733],[1.30113,103.77342],[1.30104,103.77367]]};
-
-const NUS_ROUTE_STOPS = {
-  A1: new Set(["KRB","LT13","AS5","BIZ2","TCOMS-OPP","PGP","KR-MRT","LT27","UHALL","UHC-OPP","YIH","CLB","Opp TCOMS","Prince George's Park (PGP)","Kent Ridge MRT (Exit A)","Faculty of Science (LT27)","University Hall","Opp University Health Centre","Yusof Ishak House (YIH)","Central Library (CLB)","Lecture Theatre 13 (LT13)","Faculty of Arts (AS5)","Business School (BIZ 2)","Kent Ridge Bus Terminal"]),
-  A2: new Set(["KRB","IT","YIH-OPP","MUSEUM","UHC","UHALL-OPP","S17","KR-MRT-OPP","PGPR","TCOMS","HSSML-OPP","NUSS-OPP","LT13-OPP","NUS Museum","University Health Centre (UHC)","Opp University Hall","Faculty of Science (S17)","Opp Kent Ridge MRT","Prince George's Park Residences (PGPR)","TCOMS","Opp Hon Sui Sen Memorial Library","Opp NUSS Guild House","Ventus (Opp LT13)","Information Technology (IT)","Opp Yusof Ishak House (Opp YIH)","Kent Ridge Bus Terminal"]),
-  D1: new Set(["COM3","HSSML-OPP","NUSS-OPP","LT13-OPP","IT","YIH-OPP","MUSEUM","UTOWN","YIH","CLB","LT13","AS5","BIZ2","COM 3 (School of Computing)","NUS Museum","University Town (UTown)","Opp Hon Sui Sen Memorial Library","Opp NUSS Guild House","Ventus (Opp LT13)","Information Technology (IT)","Opp Yusof Ishak House (Opp YIH)","Yusof Ishak House (YIH)","Central Library (CLB)","Lecture Theatre 13 (LT13)","Faculty of Arts (AS5)","Business School (BIZ 2)"]),
-  D2: new Set(["COM3","TCOMS-OPP","PGP","KR-MRT","LT27","UHALL","UHC-OPP","MUSEUM","UTOWN","UHC","UHALL-OPP","S17","KR-MRT-OPP","PGPR","TCOMS","COM 3 (School of Computing)","Opp TCOMS","Prince George's Park (PGP)","Kent Ridge MRT (Exit A)","Faculty of Science (LT27)","University Hall","Opp University Health Centre","NUS Museum","University Town (UTown)","University Health Centre (UHC)","Opp University Hall","Faculty of Science (S17)","Opp Kent Ridge MRT","Prince George's Park Residences (PGPR)","TCOMS"]),
-  E: new Set(["UTOWN","MUSEUM","YIH","CLB","LT13","AS5","BIZ2","COM3","COM 3 (School of Computing)","NUS Museum","University Town (UTown)","Yusof Ishak House (YIH)","Central Library (CLB)","Lecture Theatre 13 (LT13)","Faculty of Arts (AS5)","Business School (BIZ 2)"]),
-  K: new Set(["PGP","KR-MRT","LT27","UHALL","UHC-OPP","YIH","CLB","SDE3-OPP","JP-SCH-16151","KV","MUSEUM","UHC","UHALL-OPP","S17","KR-MRT-OPP","PGPR","Prince George's Park (PGP)","Kent Ridge MRT (Exit A)","Faculty of Science (LT27)","University Hall","Opp University Health Centre","NUS Museum","University Health Centre (UHC)","Opp University Hall","Faculty of Science (S17)","Opp Kent Ridge MRT","Prince George's Park Residences (PGPR)","Yusof Ishak House (YIH)","Central Library (CLB)","Opp SDE 3","The Japanese Primary School","Kent Vale"]),
-  R1: new Set(["KV","UTOWN","MUSEUM","YIH","CLB","LT13","AS5","BIZ2","TCOMS-OPP","PGP","Kent Vale","University Town (UTown)","NUS Museum","Yusof Ishak House (YIH)","Central Library (CLB)","Lecture Theatre 13 (LT13)","Faculty of Arts (AS5)","Business School (BIZ 2)","Opp TCOMS","Prince George's Park (PGP)"]),
-  R2: new Set(["PGP","TCOMS","HSSML-OPP","NUSS-OPP","LT13-OPP","IT","YIH-OPP","MUSEUM","UTOWN","KV","Prince George's Park (PGP)","TCOMS","Opp Hon Sui Sen Memorial Library","Opp NUSS Guild House","Ventus (Opp LT13)","Information Technology (IT)","Opp Yusof Ishak House (Opp YIH)","NUS Museum","University Town (UTown)","Kent Vale"])
+// Polyline5-encoded NUS internal shuttle routes (decoded lazily on first map/geometry access)
+const _ENCODED_ROUTE_PATHS = {
+  "A1": "sv{FemjxRYe@Q]Pg@V]V[AAEGEKEKCG[Js@Ls@HS?YEWQMUEAGW@EAGPBD@P@@?`@@f@CHCPCTGTGJCJGh@_@TUPYNYL]@EF[B_@Dg@B]BMFa@DWHUHWJSRc@Xe@t@}@NMFG\\a@L_@FW@EL_@@CH_@@Ea@W_@UaAq@MIk@YSEGAQEQCYGOEIMCIAWAIAu@A]?IBYC{@Eu@?O?G@Ef@}@HMhAmBHSFUFWD[BeABSBYDQBEDMJSXc@RYd@u@DGHMBMLe@DK??FIHGJGJELETCB?FALCZINIBATQLUFIFSB[AWEi@CYQq@e@qAc@oAa@gA]}@ZSb@g@FIMOk@o@m@o@GGIIGIA?c@g@eAeASQYW[IMAGAI?M@SDe@NE?[Bk@BE?I@G@GBGBk@Za@VMH{@f@_@RMFGLAFAFAL@P?NLAB?AIBGNMHOHKROTOPIp@YFCDBD@BL?FEFYJYJIDOFMDOLEBQTEBA@C?OBE@C?M@?L?D?F?FM?AO?EAKAICUGIIAuAn@OJEDOHOJYVQPIH[d@Ub@CFC@Ub@AFAHAR?PAJC^KX]j@Yb@GPGL?@GTC\\?F?V?P?J@L?L@F?F@L?N?NAHAHBPF^H\\JV@DHZFVDX?L?Z?\\I`@ELKh@KZEPIZWbASp@INEJIJU\\SXWZe@d@g@Zc@\\KPMVK`@EP?P?J?DD`@@\\?BC`@?BG\\a@v@QRGHANELCHDNDDHNNFZPFBPHTNh@`@XXT\\NXf@|@HHHHRJLFZHj@Nh@NJFVHPJTLFDJHBD@@NNBBJJBDBBJRJf@F`@@V?XA\\ChA?H?RL@H?R@`@Bd@Lb@L^N`@H@FBBFT?DPBZB^AXAb@G\\GVKd@S\\Y\\]TYJOFCF@FDDFMPQTSRUV_@`@IFWL[Js@L[DLn@Rp@^f@j@d@",
+  "A2": "sv{FemjxRHDJDLJd@VBDRNPLTPPLFDf@^r@d@p@d@FDVPUXUQIEi@a@uAaAYUc@Y]WIE]UEEQKQIu@]s@So@MMAc@EWAg@A}@?k@CM?S?@a@?E?EI]Ig@UkAGi@Ag@?M@KDkBAa@Ea@GSIQMOCEGEIGIEUO]FG?M@I?ECEAEAGCRm@Sl@FBD@D@DBH?LA@ETOMMYS_@Wa@U_@KWGOESMUSe@s@[k@W_@][SMWQIE}@c@SGMEWCSGGESAQ?U?K@SBUF_@NWJGJKPCDC@GPEHQ^MVMVK\\CHG\\APO?O??IDUDWPq@@ADQHOVe@DIBIDGAC?C@C@EBCBCFA@?HCHEPKTMXKZKVCRAb@?HAJAFAFANAXQHCDAFIPS`@w@F]?CBa@Aa@Ea@?E?K?O?ADQJa@LWJQb@]f@[d@e@V[RYT]HKDKHORq@Jc@J_@H[DQJ[Pw@Ha@?]?[?MEYGWI[AEKWI]G_@CQAGCOEa@?ICw@@g@@UBSDYHQNWLQNWJSJ_@@E@U@C@I@M?C?O@S@G@UFMAG@EBEBCB?DA^a@RYRUTSFIHGNMVOf@U^YTQ@GBEFCFAF?PGpAu@FEbAs@FCZMd@MTARAR?VARAPEBABAHGRQHIRSJJHHt@r@`BbBNL^b@FHFH`@`@v@|@LLMLGHc@f@[R\\|@`@fAb@nAd@pAPp@B?B?FBBFDJ@DBJBD?V?BABQdAGEGCGHMTUPC@OH[HMBK@UBMDKDKFIFGH??EJMd@CLILEFe@t@SXYb@KRELCDEPCXCRCdAEZGVGTIRiAlBIL]n@ILAD?FDdABz@CX?H@\\@t@@H@VBHHLNDXFPBPDZFj@XHDBB`Ap@^T`@VADI^BZBHDFZT]H[HWH]`@GFOLu@|@Yd@Sb@KRCJEJITEVG`@CLC\\Ef@C^I`@M\\OXQXUTi@^KFKBUFUF[Fg@Ba@AA?QAEAQC]I\\H@FBBFT?DPBZB^AXAb@G\\GVKd@S\\Y\\]TYJOFCF@FDDFMPQTSRUV_@`@IFWL[Js@LG@LdB^f@j@d@",
+  "D1": "ey{FcrkxRnBo@DAXE@VBHHLNDXFPBPDZFj@XHDBB`Ap@^T`@VADI^BZBHDFZT]H[HWH]`@GFOLu@|@Yd@Sb@KRCJEJITEVG`@CLC\\Ef@C^I`@M\\OXQXUTi@^KFKBUFUF[Fg@Ba@AA?QAEAQC]IC?_@Oc@Me@Ma@CSAI?MAYE?M@KDkBAa@Ea@GSIQMOCEGEIGIEUO]FG?M@I?ECEAEAGCRm@Sl@FBD@D@DBH?LA@ETOMMYS_@Wa@U_@KWGOESMUSe@s@[k@W_@][SMWQIE}@c@SGMEWCSGGESAQ?U?K@SBUF_@NWJGJKPCDC@GPEHQ^MVMVK\\CHG\\APO?O??IDUDWPq@@ADQHOVe@DIBIDGACAACEMOEIACMG[Gi@AYBe@LOHwBv@q@Ng@DWA[EYKMIKKMM[e@OWKWACEUAo@Ho@C_@CIAIE@E@EAEACCAEAE@E@C@CDCBAB?D@B@BBBB@DADADCD@HBHB^@VJVBF@FBPBP@PDTF^FPBPLLJJLHXJZDV@f@Ep@OvBw@NId@MXCh@@ZFLF@BH?PFHBFA@?HCHEPKTMXKZKVCRAb@?HAJAFAFANAJ?HDFHDNDDHNNFZPFBPHTNh@`@XXT\\NXf@|@HHHHRJLFZHj@Nh@NJFVHPJTLFDJHBDDDJJBBJJBDBBJRJf@F`@@V?XA\\ChA?H?RL@H?R@`@Bd@Lb@L^N`@HPBD@P@@?`@@f@CHCPCTGTGJCJGh@_@TUPYNYL]@EF[B_@Dg@B]BMFa@DWHUHWJSRc@Xe@t@}@NMFG\\a@L_@FW@EL_@@CH_@@Ea@W_@UaAq@MIk@YSEGAQEQCYGOEIMCIAWYDE@oBn@",
+  "D2": "ey{FcrkxRnBo@DAXEAIAu@A]?IBYC{@Eu@?O?G@Ef@}@HMhAmBHSFUFWD[BeABSBYDQBEDMJSXc@RYd@u@DGHMBMLe@DK??FIHGJGJELETCB?FALCZINIBATQLUFIFSB[AWEi@CYQq@e@qAc@oAa@gA]}@ZSb@g@FIMOk@o@m@o@GGIIGIA?c@g@eAeASQYW[IMAGAI?M@SDe@NE?[Bk@BE?I@G@GBGBk@Za@VMHUNe@V_@RMFSJAFCHGDI@IAuAn@OJEDOHOJYVQPIH[d@Ub@CFC@Ub@AFAHAR?PAJC^KX]j@Yb@GPGL?@GTC\\?F?V?P?J@L?L@F?F@L?N?NAHAHBPF^H\\JV@DHZFVDX?L?Z?\\I`@ELKh@KZEPIZWbASp@INEJIJU\\SXWZe@d@g@Zc@\\KPMVK`@EP?P?J?DD`@@\\?BC`@?BG\\a@v@QRGHANELCHDNCJIFIBWCSGGESAQ?U?K@SBUF_@NWJGJKPCDC@GPEHQ^MVMVK\\CHG\\APO?O??IDUDWPq@@ADQHOVe@DIBIDGACAACEMOEIACMG[Gi@AYBe@LOHwBv@q@Ng@DWA[EYKMIKKMMMSMQOWKWGYAo@Ho@C_@CIAIE@E@EAEACCAEAE@E@C@CDCBAB?D@B@BBBB@DADADCD@HBHB^@VJVBF@FBPBP@PDTF^FPBPLLJJLHXJZDV@f@Ep@OvBw@NId@MXCh@@ZFLF@BH?PFHBFA@?HCHEPKTMXKZKVCRAb@?HAJAFAFANAXQHCDAFIPS`@w@F]?CBa@Aa@Ea@?E?K?O?ADQJa@LWJQb@]f@[d@e@V[RYT]HKDKHORq@HWLk@H[DQJ[Pw@Ha@?]?[?MEYGWI[AEKWI]G_@CQAGCOEa@?ICw@@g@@UBSDYHQNWLQNWJSJ_@@E@U@C@I@M?C?O@S@G@UFMAG@EBEBCB?DA^a@RYRUTSFIHGNMVOf@U^YTQ@GBEFCFAF?PGnAs@@AjAy@FCZMd@MTARAR?VARAPEBABAHGRQHIRSJJHHt@r@`BbBNL^b@FHFH`@`@v@|@LLMLGHc@f@[R\\|@`@fAb@nAd@pAPp@B?B?FBBFDJ@DBJBD?D?TABQdAGEGCGHMTUPC@OH[HMBK@UBMDKDKFIFGH??EJMd@CLILEFe@t@SXYb@KRELCDEPCXCRCdAEZGVGTIRiAlBIL]n@ILAD?FDdABz@CX?H@\\@t@@HYDE@oBn@",
+  "K": "mh{FgrlxRFALCZINIBATQLUFIFSB[AWEi@CYQq@e@qAc@oAa@gA]}@ZSb@g@FIMOk@o@m@o@GGIIGIA?c@g@eAeASQYW[IMAGAI?M@SDe@NE?[Bk@BE?I@G@GBGBk@Za@VMHWNc@V_@RMFSJAFCHGDI@IAuAn@OJEDOHOJYVQPIH[d@Ub@CFC@Ub@AFAHAR?PAJC^KX]j@Yb@GPGL?@GTC\\?F?V?P?J@L?L@F?F@L?N?NAHAHBPF^H\\JV@DHZFVDX?L?Z?\\I`@ELKh@KZEPIZWbASp@INEJIJU\\SXWZe@d@g@Zc@\\KPMVK`@EP?P?J?DD`@@\\?BC`@?BG\\a@v@QRGHANELCHDNDDHNNFZPFBPHTNh@`@XXT\\NXf@|@HHHHRJLFZHj@Nh@NJFVHPJTLFDJHBD@@NNBBJJBDBBJRJf@F`@@V?XA\\ChA?H?R@l@@NDd@BLN`ADRFZ?@?B?`@S?K?}HSM?O?i@CcFK_ACc@AoAKmASGASGAASG[Mq@Uk@UUIEHGLSl@KJCOJ_@Jc@BGHYFOPk@f@iBJa@DQDQFYBWB]?g@AEC]Ge@Ea@?CAY@U?IDUDWPq@@ADQHOVe@DIBIDGAC?C@C@EBCBCFA@?HCHEPKTMXKZKVCRAb@?HAJAFAFANAXQHCDAFIPS`@w@F]?CBa@Aa@Ea@?E?K?O?ADQJa@LWJQb@]f@[d@e@V[RYT]HKDKHORq@HWLk@H[DQJ[Pw@Ha@?]?[?MEYGWI[AEKWI]G_@CQAGCOEa@?ICw@@g@@UBSDYHQNWLQNWJSJ_@@E@U@C@I@M?C?O@S@G@UFMAG@EBEBCB?DA^a@RYRUTSFIHGNMVOf@U^YTQ@GBEFCFAF?PGnAs@@AjAy@FCZMd@MTARAR?VARAPEBABAHGRQHIRSJJHHt@r@`BbBNL^b@FHFH`@`@v@|@LLMLGHc@f@[R\\|@`@fAb@nAd@pAPp@B?B?FBBFDJ@DBJBD?J",
+  "R1": "eg}FiqjxRCOJ_@Jc@BGHYFOPk@f@iBJa@DQDQFYBWB]?g@AEC]Ge@Ea@?CAY@U?IDUDWNm@BEDQHOVe@DIBIDGACAACEMOEIACMG[Gi@AYBe@LOHwBv@q@Ng@DWA[EYKMIKKMM[e@OWKWCKCMAo@Ho@C_@CIAIE@E@EAEACCAEAE@E@C@CDCBAB?D@B@BBBB@DADADCD@HBHB^@VJVBF@FBPBP@PDTF^FPBPLLJJLHXJZDV@f@Ep@OvBw@NId@MXCh@@ZFLF@BH?PFHBFA@?HCHEPKTMXKZKVCRAb@?HAJAFAFANAJ?HDFHDNDDHNNFb@T??PHTNh@`@XXT\\NXf@|@HHHHRJLFZHj@Nh@NJFVHPJTLFDJHBDPPBBJJBDBBJR@HH\\F`@@V?XA\\ChA?H?RL@H?R@`@Bd@Lb@L^N`@HPBD@P@@?Z@D?f@CZGTGTGJCJGh@_@TUPYNYL]Ha@B_@@CBc@B]BMFa@DWHUHWJSRc@Xe@t@}@NMFG\\a@L_@FW@EL_@@CH_@@Ea@W_@UaAq@MIk@Y[GQEEAKAYGOEIMCIAWAIAu@A]?IBYC{@EeA?G@Ef@}@HMhAmBHSFUFWD[BeABSBYDQBEDMJSXc@RYd@u@DGHMBMLe@DK??FIHGJGJELEPC",
+  "R2": "uh{FgrlxRQBMDKDKFIFGH??EJMd@CLILEFe@t@SXYb@KRELCDEPCXCRCdAEZGVGTIRiAlBILg@|@AD?FDdABz@CX?H@\\@t@@H@VBHHLNDXFPBPDZFTJTLLH`Ap@^T`@VADI^BZBHDFZT]H[HWH]`@GFOLu@|@Yd@Sb@KRIVIT?BERG`@CLC\\Ef@C^I`@M\\OXQXUTi@^KFKBUFUF[Fg@Ba@AA?QAEAQC]IC?_@Oc@Me@Ma@CSAI?MAYE?M@KDkBAa@Ea@GSIQMOCEGEIGIEUO]FG?M@I?ECEAEAGCRm@Sl@FBD@D@DBH?LA@ETOMMYS_@Wa@U_@KWGOESMUSe@s@[k@W_@][SMWQUMq@[SGMEWCSGGESAQ?U?K@SBUF_@NWJGJKPCDC@E@C?E?CACCCAAEACAACEMOEIACMG[Gi@AYBe@LOHwBv@q@Ng@DWA[EYKMIKKMM[e@OWKWEWAAAo@Ho@C_@CIAIE@E@EAEACCAEAE@E@C@CDCBAB?D@B@BBBB@DADADCD@HBHB^@VJVBF@FBPBP@PDTF^FPBPLLJJLHXJZDV@f@Ep@OvBw@NId@MXCh@@ZFLF@BH?PFHBFA@?B?D@BBBB@D@DADABCDC@GPEHQ^MVMVK\\CHG\\APCr@Dd@@PBl@?\\Cz@Id@GXENK^i@lBMl@ELKXEHGLSl@KJ",
+  "E": "ey{FcrkxRnBo@DAXE@VBHHLNDXFPBPDZFj@XHDBB`Ap@^T`@VADI^BZBHDFZT]H[HWH]`@GFOLu@|@Yd@Sb@KRCJEJITEVG`@CLC\\Ef@C^I`@M\\OXQXUTi@^KFKBUFUF[Fg@Ba@AA?QAEAQC]IC?_@Oc@Me@Ma@CSAI?MAYE?M@KDkBAa@Ea@GSIQMOCEGEIGIEUO]FG?M@I?ECEAEAGCRm@Sl@FBD@D@DBH?LA@ETOMMYS_@Wa@U_@KWGOESMUSe@s@[k@W_@][SMWQIE}@c@SGMEWCSGGESAQ?U?K@SBUF_@NWJGJKPCDC@GPEHQ^MVMVK\\CHG\\APO?O??IDUDWPq@"
 };
+const _DECODED_ROUTE_PATHS = Object.create(null);
+
+function decodePolyline5(encoded) {
+  if (!encoded) return [];
+  const points = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const readDelta = () => {
+    let shift = 0;
+    let result = 0;
+    let b;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    return (result & 1) ? ~(result >> 1) : (result >> 1);
+  };
+  while (index < encoded.length) {
+    lat += readDelta();
+    lng += readDelta();
+    points.push([lat / 1e5, lng / 1e5]);
+  }
+  return points;
+}
+
+const NUS_ROUTE_PATHS = {};
+for (const _routeCode of Object.keys(_ENCODED_ROUTE_PATHS)) {
+  Object.defineProperty(NUS_ROUTE_PATHS, _routeCode, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      let coords = _DECODED_ROUTE_PATHS[_routeCode];
+      if (!coords) {
+        coords = decodePolyline5(_ENCODED_ROUTE_PATHS[_routeCode]);
+        _DECODED_ROUTE_PATHS[_routeCode] = coords;
+      }
+      return coords;
+    }
+  });
+}
 
 const NUS_ORDERED_ROUTE_STOPS = {
   A1: ["PGP", "KR-MRT", "LT27", "UHALL", "UHC-OPP", "YIH", "CLB", "LT13", "AS5", "BIZ2", "TCOMS-OPP", "PGP"],
@@ -1933,24 +2657,147 @@ const NUS_ORDERED_ROUTE_STOPS = {
   R2: ["PGP", "TCOMS", "HSSML-OPP", "NUSS-OPP", "LT13-OPP", "IT", "YIH-OPP", "MUSEUM", "UTOWN", "KV"]
 };
 
+const NUS_ROUTE_STOPS = {};
+for (const [r, codes] of Object.entries(NUS_ORDERED_ROUTE_STOPS)) {
+  const s = new Set();
+  const list = (r === 'A1' || r === 'A2') ? ['KRB', ...codes] : codes;
+  for (let i = 0; i < list.length; i++) {
+    const code = list[i];
+    if (r === 'A2' && code === 'PGP') continue;
+    s.add(code);
+    const stop = STOP_BY_KEY.get(code);
+    if (stop?.name) s.add(stop.name);
+  }
+  NUS_ROUTE_STOPS[r] = s;
+}
+
+const SERVICED_ROUTES_MAP = new Map();
+const ROUTE_ORDER_KEYS = Object.keys(NUS_ROUTE_STOPS);
+const ROUTE_STOP_OBJECTS = Object.create(null);
+for (let i = 0; i < ROUTE_ORDER_KEYS.length; i++) {
+  const route = ROUTE_ORDER_KEYS[i];
+  const serviced = NUS_ROUTE_STOPS[route];
+  for (const key of serviced) {
+    let list = SERVICED_ROUTES_MAP.get(key);
+    if (!list) {
+      list = [];
+      SERVICED_ROUTES_MAP.set(key, list);
+    }
+    if (!list.includes(route)) list.push(route);
+  }
+  const routeStops = [];
+  for (let j = 0; j < NUS_BUS_STOPS.length; j++) {
+    const stop = NUS_BUS_STOPS[j];
+    if (serviced.has(stop.name) || serviced.has(stop.code)) routeStops.push(stop);
+  }
+  ROUTE_STOP_OBJECTS[route] = routeStops;
+}
+
+const STOP_GRID_STEP = 0.0018; // ~200m cells; any point outside a 3x3 block is >=200m away
+const _STOP_GRID = new Map();
+for (let i = 0; i < NUS_BUS_STOPS.length; i++) {
+  const stop = NUS_BUS_STOPS[i];
+  const cx = Math.floor(stop.lng / STOP_GRID_STEP);
+  const cy = Math.floor(stop.lat / STOP_GRID_STEP);
+  const cellKey = (cx + 100000) * 262144 + (cy + 100000);
+  let bucket = _STOP_GRID.get(cellKey);
+  if (!bucket) {
+    bucket = [];
+    _STOP_GRID.set(cellKey, bucket);
+  }
+  bucket.push(stop);
+}
+
 function getStopByCodeOrName(identifier) {
   if (!identifier) return null;
-  return NUS_BUS_STOPS.find(s => s.code === identifier || s.name === identifier) || null;
+  return STOP_BY_KEY.get(identifier) || null;
 }
+
+const DEG_TO_RAD = Math.PI / 180;
+const EARTH_DEG_M = 6371e3 * DEG_TO_RAD;
 
 function getDistanceToStop(lat1, lon1, lat2, lon2) {
   if (lat1 === null || lon1 === null || lat2 === null || lon2 === null ||
       lat1 === undefined || lon1 === undefined || lat2 === undefined || lon2 === undefined) return Infinity;
+  const dLatDeg = lat2 - lat1;
+  const dLonDeg = lon2 - lon1;
+  if (dLatDeg > -0.5 && dLatDeg < 0.5 && dLonDeg > -0.5 && dLonDeg < 0.5) {
+    const dy = dLatDeg * EARTH_DEG_M;
+    const dx = dLonDeg * EARTH_DEG_M * Math.cos((lat1 + lat2) * 0.5 * DEG_TO_RAD);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
   const R = 6371e3;
-  const phi1 = lat1 * Math.PI / 180;
-  const phi2 = lat2 * Math.PI / 180;
-  const deltaPhi = (lat2 - lat1) * Math.PI / 180;
-  const deltaLambda = (lon2 - lon1) * Math.PI / 180;
-  const a = Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+  const phi1 = lat1 * DEG_TO_RAD;
+  const phi2 = lat2 * DEG_TO_RAD;
+  const deltaPhi = dLatDeg * DEG_TO_RAD;
+  const deltaLambda = dLonDeg * DEG_TO_RAD;
+  const sinDPhi = Math.sin(deltaPhi * 0.5);
+  const sinDLam = Math.sin(deltaLambda * 0.5);
+  const a = sinDPhi * sinDPhi +
             Math.cos(phi1) * Math.cos(phi2) *
-            Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+            sinDLam * sinDLam;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function findNearestStopWithin65m(lat, lng) {
+  if (lat === null || lng === null || lat === undefined || lng === undefined) return null;
+  const cx = Math.floor(lng / STOP_GRID_STEP);
+  const cy = Math.floor(lat / STOP_GRID_STEP);
+  let bestStop = null;
+  let bestDist = 65;
+  for (let dx = -1; dx <= 1; dx++) {
+    const base = (cx + dx + 100000) * 262144 + 100000;
+    for (let dy = -1; dy <= 1; dy++) {
+      const bucket = _STOP_GRID.get(base + cy + dy);
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        const stop = bucket[i];
+        const d = getDistanceToStop(lat, lng, stop.lat, stop.lng);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestStop = stop;
+        }
+      }
+    }
+  }
+  return bestStop;
+}
+
+function findNearestRouteStop(lat, lng, routeCode) {
+  if (lat === null || lng === null || lat === undefined || lng === undefined) return null;
+  const serviced = routeCode ? NUS_ROUTE_STOPS[routeCode] : null;
+  const cx = Math.floor(lng / STOP_GRID_STEP);
+  const cy = Math.floor(lat / STOP_GRID_STEP);
+  let bestStop = null;
+  let bestDist = Infinity;
+  for (let dx = -1; dx <= 1; dx++) {
+    const base = (cx + dx + 100000) * 262144 + 100000;
+    for (let dy = -1; dy <= 1; dy++) {
+      const bucket = _STOP_GRID.get(base + cy + dy);
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        const stop = bucket[i];
+        if (serviced && !serviced.has(stop.name) && !serviced.has(stop.code)) continue;
+        const d = getDistanceToStop(lat, lng, stop.lat, stop.lng);
+        if (d < bestDist) {
+          bestDist = d;
+          bestStop = stop;
+        }
+      }
+    }
+  }
+  if (bestStop && bestDist <= 180) return { stop: bestStop, dist: bestDist };
+
+  const candidates = (routeCode && ROUTE_STOP_OBJECTS[routeCode]) || NUS_BUS_STOPS;
+  for (let i = 0; i < candidates.length; i++) {
+    const stop = candidates[i];
+    const d = getDistanceToStop(lat, lng, stop.lat, stop.lng);
+    if (d < bestDist) {
+      bestDist = d;
+      bestStop = stop;
+    }
+  }
+  return bestStop ? { stop: bestStop, dist: bestDist } : null;
 }
 
 function calculateBearing(lat1, lon1, lat2, lon2) {
@@ -2038,13 +2885,15 @@ function updateVehicleMovement(bus) {
 }
 
 function getServicedRoutesForStop(stopCode, stopName) {
-  const routes = [];
-  for (const [route, stops] of Object.entries(NUS_ROUTE_STOPS)) {
-    if ((stopCode && stops.has(stopCode)) || (stopName && stops.has(stopName))) {
-      routes.push(route);
-    }
-  }
-  return routes;
+  const byCode = stopCode ? SERVICED_ROUTES_MAP.get(stopCode) : null;
+  const byName = stopName ? SERVICED_ROUTES_MAP.get(stopName) : null;
+  if (byCode && !byName) return byCode.slice();
+  if (byName && !byCode) return byName.slice();
+  if (!byCode && !byName) return [];
+  if (byCode.length === byName.length && byCode.every((r, idx) => r === byName[idx])) return byCode.slice();
+  const merged = new Set(byCode);
+  for (let i = 0; i < byName.length; i++) merged.add(byName[i]);
+  return ROUTE_ORDER_KEYS.filter(r => merged.has(r));
 }
 
 async function fetchStopEtas(stopCode) {
@@ -2217,23 +3066,18 @@ function updateStopMarkerPopups() {
 }
 
 function updateMapStopSelectDropdown() {
-  const select = $('selectMapStop');
-  if (!select) return;
-  const stops = [...NUS_BUS_STOPS].sort((a, b) => a.name.localeCompare(b.name));
-  select.innerHTML = '<option value="all">Jump to Bus Stop…</option>' + stops.map(s => `<option value="${escapeHtml(s.code || s.name)}">${escapeHtml(s.name)}</option>`).join('');
-  select.value = STATE.selectedMapStop;
+  const html = '<option value="all">Jump to Bus Stop…</option>' + SORTED_BUS_STOPS.map(s => `<option value="${escapeHtml(s.code || s.name)}">${escapeHtml(s.name)}</option>`).join('');
+  setSelectHtmlIfChanged('selectMapStop', html, STATE.selectedMapStop);
 }
 
 function updateTimelineVehicleDropdown() {
-  const select = $('selectTimelineVehicle');
-  if (!select) return;
   const buses = [...STATE.allFleet].sort((a, b) => String(a.vehplate).localeCompare(String(b.vehplate)));
-  select.innerHTML = '<option value="all">All fleet (Campus &amp; Routes)</option>' + buses.map(b => `<option value="${escapeHtml(b.vehplate)}">${escapeHtml(b.vehplate)} (${escapeHtml(b.route_code)})</option>`).join('');
-  select.value = STATE.selectedTimelineVehicle;
+  const html = '<option value="all">All fleet (Campus &amp; Routes)</option>' + buses.map(b => `<option value="${escapeHtml(b.vehplate)}">${escapeHtml(b.vehplate)} (${escapeHtml(b.route_code)})</option>`).join('');
+  setSelectHtmlIfChanged('selectTimelineVehicle', html, STATE.selectedTimelineVehicle);
 }
 
-function recordVehicleStopCrowd(bus, stopCode, stopName, customData = null) {
-  if (!bus || !stopCode) return;
+function recordVehicleStopCrowd(bus, stopCode, stopName, customData = null, options = null) {
+  if (!bus || !stopCode) return false;
   const plate = bus.vehplate;
   const route = bus.route_code;
   const cap = numeric(bus.capacity) || 88;
@@ -2250,7 +3094,7 @@ function recordVehicleStopCrowd(bus, stopCode, stopName, customData = null) {
     crowdLvl = busCrowd({ ridership, occupancy: occVal, capacity: cap });
   }
 
-  if (ridership === null && occVal === null) return;
+  if (ridership === null && occVal === null) return false;
 
   const entry = {
     stopCode,
@@ -2277,7 +3121,8 @@ function recordVehicleStopCrowd(bus, stopCode, stopName, customData = null) {
     STATE.stopCrowdStorage.byRoute[route][stopCode] = entry;
   }
 
-  saveStopCrowdStorage();
+  if (!options?.deferSave) saveStopCrowdStorage();
+  return true;
 }
 
 function closeDwellSession(plate, dwell, now) {
@@ -2308,6 +3153,7 @@ function updateLiveStopsCrowdReadings(buses) {
   if (!Array.isArray(buses) || !buses.length) return;
   const now = Date.now();
   const seenPlates = new Set();
+  let wroteStopCrowd = false;
 
   for (const bus of buses) {
     if (!hasCoordinates(bus)) continue;
@@ -2323,7 +3169,9 @@ function updateLiveStopsCrowdReadings(buses) {
     if (progression.atStopIndex >= 0) {
       const stopInfo = progression.stops[progression.atStopIndex];
       if (stopInfo) {
-        recordVehicleStopCrowd(bus, stopInfo.code, stopInfo.name);
+        if (recordVehicleStopCrowd(bus, stopInfo.code, stopInfo.name, null, { deferSave: true })) {
+          wroteStopCrowd = true;
+        }
 
         const currentDwell = STATE.activeBusDwells.get(bus.vehplate);
         if (currentDwell && currentDwell.stopCode === stopInfo.code) {
@@ -2360,6 +3208,7 @@ function updateLiveStopsCrowdReadings(buses) {
       closeDwellSession(plate, dwell, dwell.lastSeen || now);
     }
   }
+  if (wroteStopCrowd) saveStopCrowdStorage();
 }
 
 async function fetchVehicleSnapshots(vehplate, routeCode) {
@@ -2406,16 +3255,45 @@ function processSnapshotsIntoStopCrowd(vehplate, routeCode, snapshots) {
   const orderedCodes = NUS_ORDERED_ROUTE_STOPS[routeCode];
   if (!orderedCodes || !Array.isArray(snapshots) || !snapshots.length) return;
 
-  let changed = false;
-  // Sort newest first
-  const sorted = [...snapshots].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-
-  for (const code of orderedCodes) {
+  const seenCodes = new Set();
+  const pendingStops = [];
+  for (let i = 0; i < orderedCodes.length; i++) {
+    const code = orderedCodes[i];
+    if (seenCodes.has(code)) continue;
+    seenCodes.add(code);
     const stop = getStopByCodeOrName(code);
-    if (!stop || typeof stop.lat !== 'number' || typeof stop.lng !== 'number') continue;
+    if (stop && typeof stop.lat === 'number' && typeof stop.lng === 'number') {
+      pendingStops.push({ code, stop });
+    }
+  }
+  if (!pendingStops.length) return;
 
-    for (const snap of sorted) {
-      if (typeof snap.lat !== 'number' || typeof snap.lng !== 'number') continue;
+  const n = snapshots.length;
+  let isAsc = true;
+  let isDesc = true;
+  let prevTs = snapshots[0]?.timestamp || 0;
+  for (let i = 1; i < n; i++) {
+    const ts = snapshots[i]?.timestamp || 0;
+    if (ts < prevTs) isAsc = false;
+    if (ts > prevTs) isDesc = false;
+    if (!isAsc && !isDesc) break;
+    prevTs = ts;
+  }
+  const orderedSnaps = (isDesc || isAsc)
+    ? snapshots
+    : [...snapshots].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  const reverse = !isDesc && isAsc;
+
+  let changed = false;
+  for (let step = 0; step < n; step++) {
+    const snap = orderedSnaps[reverse ? (n - 1 - step) : step];
+    if (typeof snap.lat !== 'number' || typeof snap.lng !== 'number') continue;
+
+    for (let j = 0; j < pendingStops.length; j++) {
+      const { code, stop } = pendingStops[j];
+      const dLat = snap.lat - stop.lat;
+      const dLng = snap.lng - stop.lng;
+      if (dLat < -0.002 || dLat > 0.002 || dLng < -0.002 || dLng > 0.002) continue;
       const dist = getDistanceToStop(snap.lat, snap.lng, stop.lat, stop.lng);
       if (dist <= 180) {
         const cap = snap.capacity || 88;
@@ -2450,9 +3328,13 @@ function processSnapshotsIntoStopCrowd(vehplate, routeCode, snapshots) {
             changed = true;
           }
         }
-        break;
+        const lastIdx = pendingStops.length - 1;
+        if (j !== lastIdx) pendingStops[j] = pendingStops[lastIdx];
+        pendingStops.pop();
+        j--;
       }
     }
+    if (!pendingStops.length) break;
   }
 
   if (changed) {
@@ -2479,12 +3361,7 @@ function extractDwellSessionsFromSnapshots(vehplate, snapshots) {
 
     let matchedStop = null;
     if (speed <= 5) {
-      for (const stop of NUS_BUS_STOPS) {
-        if (getDistanceToStop(s.lat, s.lng, stop.lat, stop.lng) <= 65) {
-          matchedStop = stop;
-          break;
-        }
-      }
+      matchedStop = findNearestStopWithin65m(s.lat, s.lng);
     }
 
     if (matchedStop && currentStop && matchedStop.code === currentStop.code) {
@@ -2774,11 +3651,26 @@ function computeRouteHeadways(buses, routeCode) {
 }
 
 function computeAllRouteHeadways(liveBuses) {
+  const busesArr = liveBuses || [];
+  const liveVer = STATE._liveVersion || 0;
+  const firstBus = busesArr.length ? busesArr[0] : null;
+  const lastBus = busesArr.length ? busesArr[busesArr.length - 1] : null;
+  if (STATE._headwaysBusesRef === busesArr &&
+      STATE._headwaysLiveVer === liveVer &&
+      STATE._headwaysLen === busesArr.length &&
+      STATE._headwaysFirstLat === firstBus?.lat &&
+      STATE._headwaysFirstLng === firstBus?.lng &&
+      STATE._headwaysLastLat === lastBus?.lat &&
+      STATE._headwaysLastLng === lastBus?.lng &&
+      STATE.routeHeadways &&
+      STATE.vehicleHeadways) {
+    return;
+  }
   const headwaysByRoute = new Map();
   const vehicleHeadways = new Map();
 
   const byRoute = new Map();
-  for (const bus of (liveBuses || [])) {
+  for (const bus of busesArr) {
     if (!bus.route_code || !hasCoordinates(bus)) continue;
     if (!byRoute.has(bus.route_code)) byRoute.set(bus.route_code, []);
     byRoute.get(bus.route_code).push(bus);
@@ -2800,6 +3692,13 @@ function computeAllRouteHeadways(liveBuses) {
 
   STATE.routeHeadways = headwaysByRoute;
   STATE.vehicleHeadways = vehicleHeadways;
+  STATE._headwaysBusesRef = busesArr;
+  STATE._headwaysLiveVer = liveVer;
+  STATE._headwaysLen = busesArr.length;
+  STATE._headwaysFirstLat = firstBus?.lat;
+  STATE._headwaysFirstLng = firstBus?.lng;
+  STATE._headwaysLastLat = lastBus?.lat;
+  STATE._headwaysLastLng = lastBus?.lng;
 }
 
 function getSingaporeDayBounds(targetDateStr = null) {
@@ -2885,8 +3784,9 @@ function computeVehicleDutyCycle(snapshots, plate) {
   };
 }
 
-function getVehicleDutySummary(plate, targetDateStr = null) {
-  const { startMs, endMs } = getSingaporeDayBounds(targetDateStr);
+function getVehicleDutySummary(plate, targetDateStr = null, precomputedBounds = null) {
+  ensureHistoryIndexed();
+  const { dateStr, startMs, endMs } = precomputedBounds || getSingaporeDayBounds(targetDateStr);
 
   const snaps = STATE.vehicleSnapshotsCache?.get(plate);
   if (snaps && snaps.length) {
@@ -2906,13 +3806,31 @@ function getVehicleDutySummary(plate, targetDateStr = null) {
     };
   }
 
-  const plateRows = STATE.vehicleDataByPlate?.get(plate) || (STATE.history24h?.vehicleData?.filter(r => r.vehplate === plate) || []);
-  const rows = plateRows.filter(r => {
-    const ts = typeof r.bucket_ts === 'number' ? r.bucket_ts : 0;
-    return ts >= startMs && ts < endMs;
-  });
+  let activeMinutes = 0;
+  const isCompact = isCompactHistory(STATE.history24h);
+  const hasPlateRows = STATE.vehicleDataByPlate?.has(plate);
+  const hasFreshPlateRows = hasPlateRows && (!isCompact || STATE.vehicleHistoryFetched?.has(`${STATE.timeMode}:${STATE.selectedDate}:${plate}`));
 
-  if (!rows.length) {
+  if (hasFreshPlateRows) {
+    const plateRows = STATE.vehicleDataByPlate.get(plate) || [];
+    for (let i = 0; i < plateRows.length; i++) {
+      const ts = typeof plateRows[i].bucket_ts === 'number' ? plateRows[i].bucket_ts : 0;
+      if (ts >= startMs && ts < endMs) activeMinutes++;
+    }
+  } else if (STATE.vehicleDutyByDate !== null) {
+    activeMinutes = STATE.vehicleDutyByDate?.[plate]?.[dateStr] || 0;
+  } else if (Array.isArray(STATE.history24h?.vehicleData)) {
+    const vData = STATE.history24h.vehicleData;
+    for (let i = 0; i < vData.length; i++) {
+      const r = vData[i];
+      if (r.vehplate === plate) {
+        const ts = typeof r.bucket_ts === 'number' ? r.bucket_ts : 0;
+        if (ts >= startMs && ts < endMs) activeMinutes++;
+      }
+    }
+  }
+
+  if (!activeMinutes) {
     return {
       activeMinutes: 0,
       activeHoursLabel: '0h 0m',
@@ -2921,7 +3839,6 @@ function getVehicleDutySummary(plate, targetDateStr = null) {
       badgeClass: 'badge-duty-standby'
     };
   }
-  const activeMinutes = rows.length;
   const h = Math.floor(activeMinutes / 60);
   const m = activeMinutes % 60;
   const activeHoursLabel = `${h}h ${m}m`;
@@ -3037,6 +3954,26 @@ function getStopDwellAndExchangeForVehicle(snapshots, stopCode) {
 }
 
 function computeStopBottlenecksAndCorridors() {
+  const liveBuses = STATE.liveBuses;
+  const liveLen = Array.isArray(liveBuses) ? liveBuses.length : 0;
+  const liveTs = STATE.live?.timestamp || STATE.live?.lastPolledAt || 0;
+  const activeSize = STATE.activeBusDwells ? STATE.activeBusDwells.size : 0;
+  const sessionsLen = Array.isArray(STATE.stopDwellSessions) ? STATE.stopDwellSessions.length : 0;
+  const lastSession = sessionsLen ? STATE.stopDwellSessions[sessionsLen - 1] : null;
+  const now = Date.now();
+  const timeBucket = Math.floor(now / 15000);
+  const bc = STATE._bottlenecksCache;
+  if (bc &&
+      bc.liveBuses === liveBuses &&
+      bc.liveLen === liveLen &&
+      bc.liveTs === liveTs &&
+      bc.activeSize === activeSize &&
+      bc.sessionsLen === sessionsLen &&
+      bc.lastSession === lastSession &&
+      bc.timeBucket === timeBucket) {
+    return bc.result;
+  }
+
   const corridors = [
     { from: 'Prince George\'s Park', to: 'Kent Ridge MRT', route: 'A1', baselineMin: 3, observedMin: 3, status: 'Normal' },
     { from: 'Central Library (CLB)', to: 'LT13', route: 'A1', baselineMin: 2, observedMin: 2, status: 'Normal' },
@@ -3062,7 +3999,6 @@ function computeStopBottlenecksAndCorridors() {
 
   // Dynamic Stop Dwell Leaderboard Aggregation
   const dwellByStop = new Map();
-  const now = Date.now();
 
   // Aggregate ongoing active dwells (strictly exclude buses resting, parked, or on downtime > 5 mins)
   if (STATE.activeBusDwells && STATE.activeBusDwells.size) {
@@ -3160,7 +4096,18 @@ function computeStopBottlenecksAndCorridors() {
     sampleCount: s.sampleCount
   }));
 
-  return { corridors, topStops, delayedCount };
+  const result = { corridors, topStops, delayedCount };
+  STATE._bottlenecksCache = {
+    liveBuses,
+    liveLen,
+    liveTs,
+    activeSize,
+    sessionsLen,
+    lastSession,
+    timeBucket,
+    result
+  };
+  return result;
 }
 
 function isCurrentTimeInRange(startHour, startMin, endHour, endMin, refTimeMs = Date.now()) {
@@ -3523,6 +4470,7 @@ function initLeafletMap() {
     zoom: 15,
     minZoom: 10,
     maxZoom: 19,
+    preferCanvas: true,
     attributionControl: false
   });
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
@@ -3709,119 +4657,270 @@ function projectPointToSegment(plat, plng, alat, alng, blat, blng) {
   return { lat: alat + t * (blat - alat), lng: alng + t * (blng - alng), t };
 }
 
+const _ROUTE_GEO_CACHE = Object.create(null);
+
+const GEO_CHUNK_SIZE = 16;
+const _SNAP_BEST = { minDegSq: Infinity, lat: 0, lng: 0, seg: -1 };
+
+function _testGeoSegment(geo, i, lat, lng) {
+  const ls = geo.lenSq[i];
+  const c = geo.cosLat[i];
+  let projLat, projLng;
+  if (ls < 1e-14) {
+    projLat = geo.alat[i];
+    projLng = geo.alng[i];
+  } else {
+    const px = (lng - geo.alng[i]) * c;
+    const py = lat - geo.alat[i];
+    const dl = geo.dlat[i];
+    const dx = geo.dlng[i] * c;
+    let t = (px * dx + py * dl) / ls;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    projLat = geo.alat[i] + t * dl;
+    projLng = geo.alng[i] + t * geo.dlng[i];
+  }
+  const ry = lat - projLat;
+  const rx = (lng - projLng) * c;
+  const dSq = ry * ry + rx * rx;
+  if (dSq < _SNAP_BEST.minDegSq) {
+    _SNAP_BEST.minDegSq = dSq;
+    _SNAP_BEST.lat = projLat;
+    _SNAP_BEST.lng = projLng;
+    _SNAP_BEST.seg = i;
+  }
+}
+
+function getRouteGeometry(routeCode) {
+  let geo = _ROUTE_GEO_CACHE[routeCode];
+  if (geo) return geo;
+  if (typeof NUS_ROUTE_PATHS === 'undefined') return null;
+  const coords = NUS_ROUTE_PATHS[routeCode];
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const segCount = coords.length - 1;
+  const alat = new Float64Array(segCount);
+  const alng = new Float64Array(segCount);
+  const dlat = new Float64Array(segCount);
+  const dlng = new Float64Array(segCount);
+  const cosLat = new Float64Array(segCount);
+  const lenSq = new Float64Array(segCount);
+  const vLat = new Float64Array(coords.length);
+  const vLng = new Float64Array(coords.length);
+  const cumDist = new Float64Array(coords.length);
+  const chunkCount = Math.ceil(segCount / GEO_CHUNK_SIZE);
+  const chunkMinLat = new Float64Array(chunkCount);
+  const chunkMaxLat = new Float64Array(chunkCount);
+  const chunkMinLng = new Float64Array(chunkCount);
+  const chunkMaxLng = new Float64Array(chunkCount);
+  for (let c = 0; c < chunkCount; c++) {
+    chunkMinLat[c] = Infinity;
+    chunkMaxLat[c] = -Infinity;
+    chunkMinLng[c] = Infinity;
+    chunkMaxLng[c] = -Infinity;
+  }
+
+  let minLat = coords[0][0], maxLat = coords[0][0];
+  let minLng = coords[0][1], maxLng = coords[0][1];
+  vLat[0] = coords[0][0];
+  vLng[0] = coords[0][1];
+  cumDist[0] = 0;
+
+  for (let i = 0; i < segCount; i++) {
+    const a0 = coords[i][0], a1 = coords[i][1];
+    const b0 = coords[i + 1][0], b1 = coords[i + 1][1];
+    if (b0 < minLat) minLat = b0;
+    if (b0 > maxLat) maxLat = b0;
+    if (b1 < minLng) minLng = b1;
+    if (b1 > maxLng) maxLng = b1;
+    vLat[i + 1] = b0;
+    vLng[i + 1] = b1;
+    cumDist[i + 1] = cumDist[i] + getDistanceToStop(a0, a1, b0, b1);
+
+    alat[i] = a0;
+    alng[i] = a1;
+    const dl = b0 - a0;
+    const dg = b1 - a1;
+    dlat[i] = dl;
+    dlng[i] = dg;
+    const c = Math.cos((a0 + b0) * 0.5 * DEG_TO_RAD);
+    cosLat[i] = c;
+    const dx = dg * c;
+    lenSq[i] = dx * dx + dl * dl;
+
+    const ch = i >> 4;
+    const sMinLat = a0 < b0 ? a0 : b0;
+    const sMaxLat = a0 > b0 ? a0 : b0;
+    const sMinLng = a1 < b1 ? a1 : b1;
+    const sMaxLng = a1 > b1 ? a1 : b1;
+    if (sMinLat < chunkMinLat[ch]) chunkMinLat[ch] = sMinLat;
+    if (sMaxLat > chunkMaxLat[ch]) chunkMaxLat[ch] = sMaxLat;
+    if (sMinLng < chunkMinLng[ch]) chunkMinLng[ch] = sMinLng;
+    if (sMaxLng > chunkMaxLng[ch]) chunkMaxLng[ch] = sMaxLng;
+  }
+  const cosMidLat = Math.cos((minLat + maxLat) * 0.5 * DEG_TO_RAD);
+  const wrapDist = getDistanceToStop(vLat[0], vLng[0], vLat[segCount], vLng[segCount]);
+  geo = {
+    segCount, alat, alng, dlat, dlng, cosLat, lenSq,
+    vLat, vLng, cumDist, wrapDist, cosMidLat,
+    chunkCount, chunkMinLat, chunkMaxLat, chunkMinLng, chunkMaxLng,
+    minLat, maxLat, minLng, maxLng
+  };
+  _ROUTE_GEO_CACHE[routeCode] = geo;
+  return geo;
+}
+
 function snapToRoute(lat, lng, routeCode, maxSnapDistance = 300) {
   if (lat === null || lng === null || lat === undefined || lng === undefined || !Number.isFinite(lat) || !Number.isFinite(lng)) {
     return { lat, lng, dist: 0, snapped: false };
   }
-  if (!routeCode || typeof NUS_ROUTE_PATHS === 'undefined') {
-    return { lat, lng, dist: 0, snapped: false };
-  }
-  const coords = NUS_ROUTE_PATHS[routeCode];
-  if (!Array.isArray(coords) || coords.length < 2) {
+  const geo = routeCode ? getRouteGeometry(routeCode) : null;
+  if (!geo) {
     return { lat, lng, dist: 0, snapped: false };
   }
 
-  let minD = Infinity;
-  let best = { lat, lng };
+  const marginDeg = maxSnapDistance / EARTH_DEG_M + 0.0005;
+  if (lat < geo.minLat - marginDeg || lat > geo.maxLat + marginDeg ||
+      lng < geo.minLng - marginDeg || lng > geo.maxLng + marginDeg) {
+    const clLat = lat < geo.minLat ? geo.minLat : (lat > geo.maxLat ? geo.maxLat : lat);
+    const clLng = lng < geo.minLng ? geo.minLng : (lng > geo.maxLng ? geo.maxLng : lng);
+    return { lat, lng, dist: getDistanceToStop(lat, lng, clLat, clLng), snapped: false };
+  }
 
-  for (let i = 0; i < coords.length - 1; i++) {
-    const p = projectPointToSegment(lat, lng, coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
-    const d = getDistanceToStop(lat, lng, p.lat, p.lng);
-    if (d < 1e-4) {
-      return { lat, lng, dist: 0, snapped: true };
-    }
-    if (d < minD) {
-      minD = d;
-      best = p;
+  _SNAP_BEST.minDegSq = Infinity;
+  _SNAP_BEST.lat = lat;
+  _SNAP_BEST.lng = lng;
+  _SNAP_BEST.seg = -1;
+
+  const { segCount, chunkCount, chunkMinLat, chunkMaxLat, chunkMinLng, chunkMaxLng, cosMidLat } = geo;
+  const boundDeg = maxSnapDistance / EARTH_DEG_M + 0.0001;
+  const boundDegSq = boundDeg * boundDeg;
+
+  for (let c = 0; c < chunkCount; c++) {
+    const dLatC = lat < chunkMinLat[c] ? chunkMinLat[c] - lat : (lat > chunkMaxLat[c] ? lat - chunkMaxLat[c] : 0);
+    const dLngC = (lng < chunkMinLng[c] ? chunkMinLng[c] - lng : (lng > chunkMaxLng[c] ? lng - chunkMaxLng[c] : 0)) * cosMidLat;
+    const cDistSq = dLatC * dLatC + dLngC * dLngC;
+    const limitSq = (_SNAP_BEST.minDegSq < boundDegSq ? _SNAP_BEST.minDegSq : boundDegSq) * 1.01;
+    if (cDistSq >= limitSq) continue;
+    const start = c * GEO_CHUNK_SIZE;
+    const end = start + GEO_CHUNK_SIZE < segCount ? start + GEO_CHUNK_SIZE : segCount;
+    for (let i = start; i < end; i++) _testGeoSegment(geo, i, lat, lng);
+  }
+
+  if (_SNAP_BEST.seg === -1) {
+    for (let c = 0; c < chunkCount; c++) {
+      const dLatC = lat < chunkMinLat[c] ? chunkMinLat[c] - lat : (lat > chunkMaxLat[c] ? lat - chunkMaxLat[c] : 0);
+      const dLngC = (lng < chunkMinLng[c] ? chunkMinLng[c] - lng : (lng > chunkMaxLng[c] ? lng - chunkMaxLng[c] : 0)) * cosMidLat;
+      const cDistSq = dLatC * dLatC + dLngC * dLngC;
+      if (cDistSq >= _SNAP_BEST.minDegSq * 1.01) continue;
+      const start = c * GEO_CHUNK_SIZE;
+      const end = start + GEO_CHUNK_SIZE < segCount ? start + GEO_CHUNK_SIZE : segCount;
+      for (let i = start; i < end; i++) _testGeoSegment(geo, i, lat, lng);
     }
   }
 
+  const minD = getDistanceToStop(lat, lng, _SNAP_BEST.lat, _SNAP_BEST.lng);
+  if (minD < 1e-4) {
+    return { lat, lng, dist: 0, snapped: true, _segIdx: _SNAP_BEST.seg };
+  }
   if (minD <= maxSnapDistance) {
-    return { lat: best.lat, lng: best.lng, dist: minD, snapped: true };
+    return { lat: _SNAP_BEST.lat, lng: _SNAP_BEST.lng, dist: minD, snapped: true, _segIdx: _SNAP_BEST.seg };
   }
-  return { lat, lng, dist: minD, snapped: false };
+  return { lat, lng, dist: minD, snapped: false, _segIdx: _SNAP_BEST.seg };
 }
 
-function getUpstreamRoutePoint(lat, lng, routeCode, distanceMeters = 50) {
-  if (!routeCode || typeof NUS_ROUTE_PATHS === 'undefined') return null;
-  const coords = NUS_ROUTE_PATHS[routeCode];
-  if (!Array.isArray(coords) || coords.length < 2) return null;
-
+function _findClosestRouteVertex(geo, lat, lng, hintedSegIdx) {
+  const { vLat, vLng, cosMidLat } = geo;
+  if (typeof hintedSegIdx === 'number' && hintedSegIdx >= 0 && hintedSegIdx < geo.segCount) {
+    const d0 = getDistanceToStop(lat, lng, vLat[hintedSegIdx], vLng[hintedSegIdx]);
+    const d1 = getDistanceToStop(lat, lng, vLat[hintedSegIdx + 1], vLng[hintedSegIdx + 1]);
+    return d0 <= d1 ? { idx: hintedSegIdx, dist: d0 } : { idx: hintedSegIdx + 1, dist: d1 };
+  }
   let bestIdx = -1;
-  let bestDist = Infinity;
-  for (let i = 0; i < coords.length; i++) {
-    const d = getDistanceToStop(lat, lng, coords[i][0], coords[i][1]);
-    if (d < bestDist) {
-      bestDist = d;
+  let bestDegSq = Infinity;
+  const n = vLat.length;
+  for (let i = 0; i < n; i++) {
+    const dy = lat - vLat[i];
+    const dx = (lng - vLng[i]) * cosMidLat;
+    const dSq = dy * dy + dx * dx;
+    if (dSq < bestDegSq) {
+      bestDegSq = dSq;
       bestIdx = i;
     }
   }
+  if (bestIdx === -1) return { idx: -1, dist: Infinity };
+  return { idx: bestIdx, dist: getDistanceToStop(lat, lng, vLat[bestIdx], vLng[bestIdx]) };
+}
+
+function getUpstreamRoutePoint(lat, lng, routeCode, distanceMeters = 50) {
+  const geo = routeCode ? getRouteGeometry(routeCode) : null;
+  if (!geo) return null;
+
+  let snapped = snapToRoute(lat, lng, routeCode, 300);
+  if (snapped._segIdx === undefined || snapped._segIdx < 0) {
+    snapped = snapToRoute(lat, lng, routeCode, 2000);
+  }
+  const { idx: bestIdx, dist: bestDist } = _findClosestRouteVertex(geo, lat, lng, snapped._segIdx);
   if (bestIdx === -1 || bestDist > 2000) return null;
 
-  const n = coords.length;
+  const { vLat, vLng, cumDist, wrapDist } = geo;
+  const n = vLat.length;
   let accumulated = 0;
   let currIdx = bestIdx;
   for (let step = 0; step < n; step++) {
     const prevIdx = (currIdx - 1 + n) % n;
-    const d = getDistanceToStop(coords[currIdx][0], coords[currIdx][1], coords[prevIdx][0], coords[prevIdx][1]);
+    const d = currIdx > 0 ? (cumDist[currIdx] - cumDist[currIdx - 1]) : wrapDist;
     accumulated += d;
     currIdx = prevIdx;
     if (accumulated >= distanceMeters) {
-      return { lat: coords[currIdx][0], lng: coords[currIdx][1] };
+      return { lat: vLat[currIdx], lng: vLng[currIdx] };
     }
   }
   if (currIdx !== bestIdx) {
-    return { lat: coords[currIdx][0], lng: coords[currIdx][1] };
+    return { lat: vLat[currIdx], lng: vLng[currIdx] };
   }
   return null;
 }
 
-function getAnimationWaypoints(fromLat, fromLng, toLat, toLng, routeCode) {
+function getAnimationWaypoints(fromLat, fromLng, toLat, toLng, routeCode, preSnappedFrom = null, preSnappedTo = null) {
   const direct = [{ lat: fromLat, lng: fromLng }, { lat: toLat, lng: toLng }];
-  if (!routeCode || typeof NUS_ROUTE_PATHS === 'undefined') return direct;
-  const routeCoords = NUS_ROUTE_PATHS[routeCode];
-  if (!Array.isArray(routeCoords) || routeCoords.length < 2) return direct;
+  const geo = routeCode ? getRouteGeometry(routeCode) : null;
+  if (!geo) return direct;
 
-  const snappedFrom = snapToRoute(fromLat, fromLng, routeCode);
-  const snappedTo = snapToRoute(toLat, toLng, routeCode);
+  let snappedFrom = preSnappedFrom || snapToRoute(fromLat, fromLng, routeCode);
+  let snappedTo = preSnappedTo || snapToRoute(toLat, toLng, routeCode);
+  if (snappedFrom._segIdx === undefined && snappedFrom.snapped !== false) {
+    const reFrom = snapToRoute(snappedFrom.lat, snappedFrom.lng, routeCode);
+    if (reFrom._segIdx !== undefined) snappedFrom = reFrom;
+  }
+  if (snappedTo._segIdx === undefined && snappedTo.snapped !== false) {
+    const reTo = snapToRoute(snappedTo.lat, snappedTo.lng, routeCode);
+    if (reTo._segIdx !== undefined) snappedTo = reTo;
+  }
+
+  const fromV = _findClosestRouteVertex(geo, snappedFrom.lat, snappedFrom.lng, snappedFrom._segIdx);
+  const toV = _findClosestRouteVertex(geo, snappedTo.lat, snappedTo.lng, snappedTo._segIdx);
+  const bestFromIdx = fromV.idx;
+  const bestToIdx = toV.idx;
   const startPt = { lat: fromLat, lng: fromLng };
   const endPt = { lat: toLat, lng: toLng };
 
-  let bestFromIdx = -1;
-  let bestFromDist = Infinity;
-  let bestToIdx = -1;
-  let bestToDist = Infinity;
-
-  for (let i = 0; i < routeCoords.length; i++) {
-    const pt = routeCoords[i];
-    const dFrom = getDistanceToStop(snappedFrom.lat, snappedFrom.lng, pt[0], pt[1]);
-    if (dFrom < bestFromDist) {
-      bestFromDist = dFrom;
-      bestFromIdx = i;
-    }
-    const dTo = getDistanceToStop(snappedTo.lat, snappedTo.lng, pt[0], pt[1]);
-    if (dTo < bestToDist) {
-      bestToDist = dTo;
-      bestToIdx = i;
-    }
-  }
-
   // If either point is far (> 2000m) from route geometry or indices match, use direct path
-  if (bestFromDist > 2000 || bestToDist > 2000 || bestFromIdx === -1 || bestToIdx === -1 || bestFromIdx === bestToIdx) {
+  if (fromV.dist > 2000 || toV.dist > 2000 || bestFromIdx === -1 || bestToIdx === -1 || bestFromIdx === bestToIdx) {
     return [startPt, endPt];
   }
 
-  let waypoints = [startPt];
-  const n = routeCoords.length;
+  const { vLat, vLng } = geo;
+  const waypoints = [startPt];
+  const n = vLat.length;
 
   if (bestToIdx > bestFromIdx) {
     const pointCount = bestToIdx - bestFromIdx;
     if (pointCount <= Math.max(600, Math.round(n * 0.85))) {
       const step = Math.max(1, Math.floor(pointCount / 40));
       for (let i = bestFromIdx + step; i < bestToIdx; i += step) {
-        waypoints.push({ lat: routeCoords[i][0], lng: routeCoords[i][1] });
+        waypoints.push({ lat: vLat[i], lng: vLng[i] });
       }
-      waypoints.push({ lat: routeCoords[bestToIdx][0], lng: routeCoords[bestToIdx][1] });
+      waypoints.push({ lat: vLat[bestToIdx], lng: vLng[bestToIdx] });
       waypoints.push(endPt);
       return waypoints;
     }
@@ -3832,15 +4931,15 @@ function getAnimationWaypoints(fromLat, fromLng, toLat, toLng, routeCode) {
       const step = Math.max(1, Math.floor(wrapCount / 40));
       let curr = bestFromIdx + step;
       while (curr < n) {
-        waypoints.push({ lat: routeCoords[curr][0], lng: routeCoords[curr][1] });
+        waypoints.push({ lat: vLat[curr], lng: vLng[curr] });
         curr += step;
       }
       curr = curr - n;
       while (curr < bestToIdx) {
-        waypoints.push({ lat: routeCoords[curr][0], lng: routeCoords[curr][1] });
+        waypoints.push({ lat: vLat[curr], lng: vLng[curr] });
         curr += step;
       }
-      waypoints.push({ lat: routeCoords[bestToIdx][0], lng: routeCoords[bestToIdx][1] });
+      waypoints.push({ lat: vLat[bestToIdx], lng: vLng[bestToIdx] });
       waypoints.push(endPt);
       return waypoints;
     }
@@ -3849,7 +4948,87 @@ function getAnimationWaypoints(fromLat, fromLng, toLat, toLng, routeCode) {
   return [startPt, endPt];
 }
 
-function animateBusMarker(marker, targetLat, targetLng, routeCode, customDuration = 5000) {
+const _ACTIVE_ANIMATIONS = new Map();
+let _sharedAnimFrameId = null;
+
+function cancelMarkerAnimation(marker) {
+  if (!marker) return;
+  _ACTIVE_ANIMATIONS.delete(marker);
+  marker._animFrameId = null;
+  marker.getElement?.()?.classList.remove('bus-in-motion');
+  if (_ACTIVE_ANIMATIONS.size === 0 && _sharedAnimFrameId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(_sharedAnimFrameId);
+    _sharedAnimFrameId = null;
+  }
+}
+
+function _tickBusAnimations(timestamp) {
+  _sharedAnimFrameId = null;
+  const now = (typeof timestamp === 'number' && timestamp > 0)
+    ? timestamp
+    : ((typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now());
+  const isMockNoTs = typeof timestamp === 'undefined';
+
+  for (const [marker, job] of _ACTIVE_ANIMATIONS) {
+    job.frameCount++;
+    // In mock/test environments with synchronous RAF:
+    if (isMockNoTs || (job.frameCount > 1 && now <= job.startTime)) {
+      job.markerEl?.classList.remove('bus-in-motion');
+      marker.setLatLng([job.targetLat, job.targetLng]);
+      marker._animLatLng = [job.targetLat, job.targetLng];
+      marker._animFrameId = null;
+      _ACTIVE_ANIMATIONS.delete(marker);
+      continue;
+    }
+
+    const elapsed = Math.max(0, now - job.startTime);
+    const rawProgress = Math.min(1, elapsed / job.duration);
+    // Smooth ease-in-out quad curve
+    const progress = rawProgress < 0.5
+      ? 2 * rawProgress * rawProgress
+      : 1 - Math.pow(-2 * rawProgress + 2, 2) / 2;
+
+    const { waypoints, segDists, pathDist, targetLat, targetLng } = job;
+    let currentLat = targetLat;
+    let currentLng = targetLng;
+
+    if (progress <= 0) {
+      currentLat = waypoints[0].lat;
+      currentLng = waypoints[0].lng;
+    } else if (progress >= 1) {
+      currentLat = targetLat;
+      currentLng = targetLng;
+    } else {
+      const targetD = progress * pathDist;
+      let i = job.segIdx || 0;
+      const lastSeg = waypoints.length - 2;
+      while (i < lastSeg && targetD > segDists[i + 1]) i++;
+      job.segIdx = i;
+      const segStart = segDists[i];
+      const segLen = segDists[i + 1] - segStart;
+      const segT = segLen > 0 ? (targetD - segStart) / segLen : 0;
+      currentLat = waypoints[i].lat + segT * (waypoints[i + 1].lat - waypoints[i].lat);
+      currentLng = waypoints[i].lng + segT * (waypoints[i + 1].lng - waypoints[i].lng);
+    }
+
+    marker.setLatLng([currentLat, currentLng]);
+    marker._animLatLng = [currentLat, currentLng];
+
+    if (rawProgress >= 1) {
+      job.markerEl?.classList.remove('bus-in-motion');
+      marker.setLatLng([targetLat, targetLng]);
+      marker._animLatLng = [targetLat, targetLng];
+      marker._animFrameId = null;
+      _ACTIVE_ANIMATIONS.delete(marker);
+    }
+  }
+
+  if (_ACTIVE_ANIMATIONS.size > 0 && typeof requestAnimationFrame === 'function') {
+    _sharedAnimFrameId = requestAnimationFrame(_tickBusAnimations);
+  }
+}
+
+function animateBusMarker(marker, targetLat, targetLng, routeCode, customDuration = 5000, targetPreSnapped = false) {
   if (!marker) return;
 
   // Retrieve current marker position
@@ -3884,6 +5063,7 @@ function animateBusMarker(marker, targetLat, targetLng, routeCode, customDuratio
 
   // If no prior position exists or invalid coordinates, set position immediately
   if (fromLat === null || fromLng === null || !Number.isFinite(targetLat) || !Number.isFinite(targetLng)) {
+    cancelMarkerAnimation(marker);
     marker.setLatLng([targetLat, targetLng]);
     marker._animLatLng = [targetLat, targetLng];
     return;
@@ -3893,41 +5073,45 @@ function animateBusMarker(marker, targetLat, targetLng, routeCode, customDuratio
 
   // If movement is negligible (< 2.5m) or excessive (> 1500m), snap without animating
   if (directDist < 2.5 || directDist > 1500) {
-    if (marker._animFrameId) {
-      cancelAnimationFrame(marker._animFrameId);
-      marker._animFrameId = null;
-    }
-    marker.getElement?.()?.classList.remove('bus-in-motion');
+    cancelMarkerAnimation(marker);
     marker.setLatLng([targetLat, targetLng]);
     marker._animLatLng = [targetLat, targetLng];
     return;
   }
 
   // Snap target coordinates onto route line if routeCode is provided
+  let snappedTargetObj = null;
   if (routeCode && typeof NUS_ROUTE_PATHS !== 'undefined' && NUS_ROUTE_PATHS[routeCode]) {
-    const snappedTarget = snapToRoute(targetLat, targetLng, routeCode);
-    if (snappedTarget.snapped !== false) {
-      targetLat = snappedTarget.lat;
-      targetLng = snappedTarget.lng;
+    if (targetPreSnapped && typeof targetPreSnapped === 'object') {
+      snappedTargetObj = targetPreSnapped;
+    } else if (targetPreSnapped) {
+      snappedTargetObj = { lat: targetLat, lng: targetLng, snapped: true };
+    } else {
+      const snappedTarget = snapToRoute(targetLat, targetLng, routeCode);
+      if (snappedTarget.snapped !== false) {
+        targetLat = snappedTarget.lat;
+        targetLng = snappedTarget.lng;
+      }
+      snappedTargetObj = snappedTarget;
     }
   }
 
   // Snap from coordinates onto route line if routeCode is provided
+  let snappedFromObj = null;
   if (routeCode && typeof NUS_ROUTE_PATHS !== 'undefined' && NUS_ROUTE_PATHS[routeCode]) {
     const snappedFrom = snapToRoute(fromLat, fromLng, routeCode);
     if (snappedFrom.snapped !== false) {
       fromLat = snappedFrom.lat;
       fromLng = snappedFrom.lng;
     }
+    snappedFromObj = snappedFrom;
   }
 
   // Cancel any existing in-flight animation on this marker
-  if (marker._animFrameId) {
-    cancelAnimationFrame(marker._animFrameId);
-    marker._animFrameId = null;
-  }
+  _ACTIVE_ANIMATIONS.delete(marker);
+  marker._animFrameId = null;
 
-  let waypoints = getAnimationWaypoints(fromLat, fromLng, targetLat, targetLng, routeCode);
+  let waypoints = getAnimationWaypoints(fromLat, fromLng, targetLat, targetLng, routeCode, snappedFromObj, snappedTargetObj);
   let pathDist = 0;
   const segDists = [0];
   for (let i = 0; i < waypoints.length - 1; i++) {
@@ -3959,68 +5143,28 @@ function animateBusMarker(marker, targetLat, targetLng, routeCode, customDuratio
   const markerEl = marker.getElement?.();
   if (markerEl) markerEl.classList.add('bus-in-motion');
 
-  let frameCount = 0;
-
-  function step(timestamp) {
-    frameCount++;
-    const now = (typeof timestamp === 'number' && timestamp > 0)
-      ? timestamp
-      : ((typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now());
-
-    // In mock/test environments with synchronous RAF:
-    if (typeof timestamp === 'undefined' || (frameCount > 1 && now <= startTime)) {
-      if (markerEl) markerEl.classList.remove('bus-in-motion');
-      marker.setLatLng([targetLat, targetLng]);
-      marker._animLatLng = [targetLat, targetLng];
-      marker._animFrameId = null;
-      return;
-    }
-
-    const elapsed = Math.max(0, now - startTime);
-    const rawProgress = Math.min(1, elapsed / duration);
-    // Smooth ease-in-out quad curve
-    const progress = rawProgress < 0.5
-      ? 2 * rawProgress * rawProgress
-      : 1 - Math.pow(-2 * rawProgress + 2, 2) / 2;
-
-    let currentLat = targetLat;
-    let currentLng = targetLng;
-
-    if (progress <= 0) {
-      currentLat = waypoints[0].lat;
-      currentLng = waypoints[0].lng;
-    } else if (progress >= 1) {
-      currentLat = targetLat;
-      currentLng = targetLng;
-    } else {
-      const targetD = progress * pathDist;
-      for (let i = 0; i < waypoints.length - 1; i++) {
-        if (targetD <= segDists[i + 1]) {
-          const segStart = segDists[i];
-          const segEnd = segDists[i + 1];
-          const segLen = segEnd - segStart;
-          const segT = segLen > 0 ? (targetD - segStart) / segLen : 0;
-          currentLat = waypoints[i].lat + segT * (waypoints[i + 1].lat - waypoints[i].lat);
-          currentLng = waypoints[i].lng + segT * (waypoints[i + 1].lng - waypoints[i].lng);
-          break;
-        }
+  _ACTIVE_ANIMATIONS.set(marker, {
+    waypoints,
+    segDists,
+    pathDist,
+    targetLat,
+    targetLng,
+    duration,
+    startTime,
+    markerEl,
+    frameCount: 0,
+    segIdx: 0
+  });
+  marker._animFrameId = _sharedAnimFrameId || 1;
+  if (_sharedAnimFrameId === null) {
+    const rafId = requestAnimationFrame(_tickBusAnimations);
+    if (_ACTIVE_ANIMATIONS.has(marker)) {
+      _sharedAnimFrameId = rafId;
+      for (const m of _ACTIVE_ANIMATIONS.keys()) {
+        m._animFrameId = rafId;
       }
     }
-
-    marker.setLatLng([currentLat, currentLng]);
-    marker._animLatLng = [currentLat, currentLng];
-
-    if (rawProgress < 1) {
-      marker._animFrameId = requestAnimationFrame(step);
-    } else {
-      if (markerEl) markerEl.classList.remove('bus-in-motion');
-      marker.setLatLng([targetLat, targetLng]);
-      marker._animLatLng = [targetLat, targetLng];
-      marker._animFrameId = null;
-    }
   }
-
-  marker._animFrameId = requestAnimationFrame(step);
 }
 
 function renderMapBuses(forceAnimate = false) {
@@ -4048,14 +5192,15 @@ function renderMapBuses(forceAnimate = false) {
     const busLat = snapped.lat;
     const busLng = snapped.lng;
     const level = busCrowd(bus), color = routeColor(bus.route_code);
-    const icon = L.divIcon({ className: 'bus-custom-marker', html: `<div class="bus-marker-node ${stale ? 'is-stale' : ''}"><div class="bus-marker-badge" style="background-color:${color};border-color:${level.color}">🚌 ${escapeHtml(bus.route_code)}</div><div class="bus-plate-subtext">${escapeHtml(bus.vehplate)}</div></div>`, iconSize: [56, 38], iconAnchor: [28, 19] });
-    const popup = `<div class="map-popup-card"><div class="map-popup-header"><span class="map-popup-route" style="background-color:${color}">${escapeHtml(bus.route_code)}</span><strong>${escapeHtml(bus.vehplate)}</strong></div><div class="bus-card-status"><span class="badge ${stale ? 'badge-secondary' : level.badge}">${stale ? 'Last known reading' : `${level.label} occupancy`}</span></div>${busReadingsMarkup(bus)}<div class="map-popup-action"><button type="button" class="btn btn-xs btn-primary btn-open-bus-dashboard" data-plate="${escapeHtml(bus.vehplate)}">Open Bus Dashboard ↗</button></div></div>`;
+    const iconKey = `${bus.route_code}|${color}|${level.color}|${stale ? 1 : 0}`;
+    const makeIcon = () => L.divIcon({ className: 'bus-custom-marker', html: `<div class="bus-marker-node ${stale ? 'is-stale' : ''}"><div class="bus-marker-badge" style="background-color:${color};border-color:${level.color}">🚌 ${escapeHtml(bus.route_code)}</div><div class="bus-plate-subtext">${escapeHtml(bus.vehplate)}</div></div>`, iconSize: [56, 38], iconAnchor: [28, 19] });
+    const popupKey = `${bus.route_code}|${bus.vehplate}|${bus.ridership ?? ''}|${bus.capacity ?? ''}|${bus.occupancy ?? ''}|${bus.lat?.toFixed?.(5) ?? ''}|${bus.lng?.toFixed?.(5) ?? ''}|${bus.speed ?? ''}|${lastSeen(bus) ?? ''}|${level.label}|${stale ? 1 : 0}`;
     let marker = STATE.busMarkers.get(bus.vehplate);
 
     const prev = STATE.previousBusPositions?.get(bus.vehplate);
     let prevLat = prev?.lat;
     let prevLng = prev?.lng;
-    if (prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lng) && bus.route_code) {
+    if (prev && !prev._preSnapped && Number.isFinite(prev.lat) && Number.isFinite(prev.lng) && bus.route_code) {
       const snappedPrev = snapToRoute(prev.lat, prev.lng, bus.route_code);
       if (snappedPrev.snapped !== false) {
         prevLat = snappedPrev.lat;
@@ -4063,9 +5208,10 @@ function renderMapBuses(forceAnimate = false) {
       }
     }
 
-    const hasValidPrev = Number.isFinite(prevLat) && Number.isFinite(prevLng) &&
-      getDistanceToStop(prevLat, prevLng, busLat, busLng) >= 2.5 &&
-      getDistanceToStop(prevLat, prevLng, busLat, busLng) <= 1500;
+    const prevDist = Number.isFinite(prevLat) && Number.isFinite(prevLng)
+      ? getDistanceToStop(prevLat, prevLng, busLat, busLng)
+      : Infinity;
+    const hasValidPrev = prevDist >= 2.5 && prevDist <= 1500;
 
     if (marker) {
       if (typeof STATE.leafletMap.hasLayer === 'function') {
@@ -4074,7 +5220,18 @@ function renderMapBuses(forceAnimate = false) {
         marker.addTo(STATE.leafletMap);
         marker._isOnMap = true;
       }
-      marker.setIcon(icon).setPopupContent(popup);
+      if (marker._iconKey !== iconKey) {
+        marker._iconKey = iconKey;
+        marker.setIcon(makeIcon());
+      }
+      if (marker._popupKey !== popupKey) {
+        const popup = `<div class="map-popup-card"><div class="map-popup-header"><span class="map-popup-route" style="background-color:${color}">${escapeHtml(bus.route_code)}</span><strong>${escapeHtml(bus.vehplate)}</strong></div><div class="bus-card-status"><span class="badge ${stale ? 'badge-secondary' : level.badge}">${stale ? 'Last known reading' : `${level.label} occupancy`}</span></div>${busReadingsMarkup(bus)}<div class="map-popup-action"><button type="button" class="btn btn-xs btn-primary btn-open-bus-dashboard" data-plate="${escapeHtml(bus.vehplate)}">Open Bus Dashboard ↗</button></div></div>`;
+        marker._popupKey = popupKey;
+        if (marker._popupHtml !== popup) {
+          marker._popupHtml = popup;
+          marker.setPopupContent(popup);
+        }
+      }
 
       if (isFilterSelection && !hasValidPrev) {
         const upstream = getUpstreamRoutePoint(busLat, busLng, bus.route_code, 50);
@@ -4086,7 +5243,7 @@ function renderMapBuses(forceAnimate = false) {
         marker.setLatLng([prevLat, prevLng]);
         marker._animLatLng = [prevLat, prevLng];
       }
-      animateBusMarker(marker, busLat, busLng, bus.route_code, 5000);
+      animateBusMarker(marker, busLat, busLng, bus.route_code, 5000, snapped);
     } else {
       let initialLat = busLat;
       let initialLng = busLng;
@@ -4101,30 +5258,28 @@ function renderMapBuses(forceAnimate = false) {
         }
       }
 
-      marker = L.marker([initialLat, initialLng], { icon }).addTo(STATE.leafletMap).bindPopup(popup, MAP_POPUP_OPTIONS);
+      const popup = `<div class="map-popup-card"><div class="map-popup-header"><span class="map-popup-route" style="background-color:${color}">${escapeHtml(bus.route_code)}</span><strong>${escapeHtml(bus.vehplate)}</strong></div><div class="bus-card-status"><span class="badge ${stale ? 'badge-secondary' : level.badge}">${stale ? 'Last known reading' : `${level.label} occupancy`}</span></div>${busReadingsMarkup(bus)}<div class="map-popup-action"><button type="button" class="btn btn-xs btn-primary btn-open-bus-dashboard" data-plate="${escapeHtml(bus.vehplate)}">Open Bus Dashboard ↗</button></div></div>`;
+      marker = L.marker([initialLat, initialLng], { icon: makeIcon() }).addTo(STATE.leafletMap).bindPopup(popup, MAP_POPUP_OPTIONS);
       marker._plate = bus.vehplate;
+      marker._iconKey = iconKey;
+      marker._popupKey = popupKey;
+      marker._popupHtml = popup;
       marker._animLatLng = [initialLat, initialLng];
       marker._isOnMap = true;
       STATE.busMarkers.set(bus.vehplate, marker);
 
-      animateBusMarker(marker, busLat, busLng, bus.route_code, 5000);
+      animateBusMarker(marker, busLat, busLng, bus.route_code, 5000, snapped);
     }
   }
   for (const [plate, marker] of STATE.busMarkers) if (!current.has(plate)) {
-    if (marker._animFrameId) {
-      cancelAnimationFrame(marker._animFrameId);
-      marker._animFrameId = null;
-    }
+    cancelMarkerAnimation(marker);
     STATE.leafletMap.removeLayer(marker);
     marker._isOnMap = false;
   }
   const allFleetPlates = new Set((STATE.allFleet || STATE.liveBuses || []).map(b => b.vehplate));
   for (const [plate, marker] of STATE.busMarkers) {
     if (!allFleetPlates.has(plate)) {
-      if (marker._animFrameId) {
-        cancelAnimationFrame(marker._animFrameId);
-        marker._animFrameId = null;
-      }
+      cancelMarkerAnimation(marker);
       STATE.leafletMap.removeLayer(marker);
       marker._isOnMap = false;
       STATE.busMarkers.delete(plate);
@@ -4185,24 +5340,31 @@ function renderMapHeadwaysAndTraffic() {
 function updateMapBusSelectDropdown() {
   const buses = [...STATE.liveBuses].sort((a, b) => String(a.vehplate).localeCompare(String(b.vehplate)));
   if (!buses.some(bus => bus.vehplate === STATE.mapBusFilter)) STATE.mapBusFilter = 'all';
-  $('selectBusVehicle').innerHTML = '<option value="all">All vehicles</option>' + buses.map(bus => `<option value="${escapeHtml(bus.vehplate)}">${escapeHtml(bus.vehplate)} (${escapeHtml(bus.route_code)})</option>`).join('');
-  $('selectBusVehicle').value = STATE.mapBusFilter;
+  const html = '<option value="all">All vehicles</option>' + buses.map(bus => `<option value="${escapeHtml(bus.vehplate)}">${escapeHtml(bus.vehplate)} (${escapeHtml(bus.route_code)})</option>`).join('');
+  setSelectHtmlIfChanged('selectBusVehicle', html, STATE.mapBusFilter);
 }
 
 function updateAvailableDatesDropdown() {
+  const today = formatLocalDate();
   const dates = [...new Set(STATE.availableDates)].filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort().reverse();
-  $('selectQuickDate').innerHTML = '<option value="">Recorded dates</option>' + dates.map(date => `<option value="${date}">${date}${date === formatLocalDate() ? ' (Today)' : ''}</option>`).join('');
-  $('selectQuickDate').value = dates.includes(STATE.selectedDate) ? STATE.selectedDate : '';
-  $('selectQuickDate').disabled = !dates.length;
-  $('inputSpecificDate').max = formatLocalDate();
-  $('inputSpecificDate').value = STATE.selectedDate;
+  const html = '<option value="">Recorded dates</option>' + dates.map(date => `<option value="${date}">${date}${date === today ? ' (Today)' : ''}</option>`).join('');
+  setSelectHtmlIfChanged('selectQuickDate', html, dates.includes(STATE.selectedDate) ? STATE.selectedDate : '');
+  const quick = $('selectQuickDate');
+  if (quick) quick.disabled = !dates.length;
+  const specific = $('inputSpecificDate');
+  if (specific) {
+    specific.max = today;
+    if (specific.value !== STATE.selectedDate) specific.value = STATE.selectedDate;
+  }
 }
 
 function openVehicleDashboard(vehplate) {
-  const bus = STATE.allFleet.find(b => b.vehplate === vehplate) ||
-              STATE.liveBuses.find(b => b.vehplate === vehplate);
+  const bus = findBusByPlate(vehplate);
   if (!bus) return;
   STATE.selectedVehiclePlate = vehplate;
+  if (isCompactHistory(STATE.history24h)) {
+    fetchVehicleHistory24h(vehplate);
+  }
 
   const modal = $('vehicleDashboardModal');
   if (!modal) return;
@@ -4265,7 +5427,23 @@ function openVehicleDashboard(vehplate) {
     }
   }
 
-  renderVehicleDetailMap(bus);
+  ensureLeafletStyles();
+  if (typeof L !== 'undefined') {
+    renderVehicleDetailMap(bus);
+  } else {
+    ensureLeafletLoaded().then(loaded => {
+      if (loaded && STATE.selectedVehiclePlate === vehplate) {
+        const mapBanner = $('vehicleMapBanner');
+        if (mapBanner) mapBanner.hidden = true;
+        renderVehicleDetailMap(bus);
+        setTimeout(() => {
+          if (STATE.vehicleDetailMap) STATE.vehicleDetailMap.invalidateSize();
+        }, 50);
+      } else if (!loaded) {
+        renderVehicleDetailMap(bus);
+      }
+    });
+  }
   renderVehicleDetailChart(bus);
   renderVehicleHourlyBarChart(bus);
   renderVehicleStopProgression(bus);
@@ -4280,12 +5458,11 @@ function openVehicleDashboard(vehplate) {
 function closeVehicleDashboard() {
   const modal = $('vehicleDashboardModal');
   if (modal) modal.hidden = true;
-  if (STATE.vehicleMarker?._animFrameId) {
-    cancelAnimationFrame(STATE.vehicleMarker._animFrameId);
-    STATE.vehicleMarker._animFrameId = null;
-  }
-  if (STATE.vehicleMarker && STATE.vehicleDetailMap) {
-    STATE.vehicleDetailMap.removeLayer(STATE.vehicleMarker);
+  if (STATE.vehicleMarker) {
+    cancelMarkerAnimation(STATE.vehicleMarker);
+    if (STATE.vehicleDetailMap) {
+      STATE.vehicleDetailMap.removeLayer(STATE.vehicleMarker);
+    }
     STATE.vehicleMarker = null;
   }
   STATE.selectedVehiclePlate = null;
@@ -4313,6 +5490,7 @@ function renderVehicleDetailMap(bus) {
       minZoom: 10,
       maxZoom: 19,
       zoomControl: true,
+      preferCanvas: true,
       attributionControl: false
     });
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
@@ -4327,10 +5505,7 @@ function renderVehicleDetailMap(bus) {
     STATE.vehicleRouteTraceGroup = null;
   }
   if (STATE.vehicleMarker && (STATE.vehicleMarker._plate !== bus.vehplate || !hasGps)) {
-    if (STATE.vehicleMarker._animFrameId) {
-      cancelAnimationFrame(STATE.vehicleMarker._animFrameId);
-      STATE.vehicleMarker._animFrameId = null;
-    }
+    cancelMarkerAnimation(STATE.vehicleMarker);
     STATE.vehicleDetailMap.removeLayer(STATE.vehicleMarker);
     STATE.vehicleMarker = null;
   }
@@ -4415,7 +5590,7 @@ function renderVehicleDetailMap(bus) {
     });
     const popupHtml = `<div class="map-popup-card"><div class="map-popup-header"><span class="map-popup-route" style="background-color:${color}">${escapeHtml(bus.route_code)}</span><strong>${escapeHtml(bus.vehplate)}</strong></div>${busReadingsMarkup(bus)}</div>`;
     if (STATE.vehicleMarker && STATE.vehicleMarker._plate === bus.vehplate) {
-      animateBusMarker(STATE.vehicleMarker, busLat, busLng, bus.route_code, 5000);
+      animateBusMarker(STATE.vehicleMarker, busLat, busLng, bus.route_code, 5000, snapped);
       STATE.vehicleMarker.setIcon?.(vehicleIcon);
       STATE.vehicleMarker.setPopupContent?.(popupHtml);
       STATE.vehicleDetailMap.panTo?.([busLat, busLng], { animate: true, duration: 5 });
@@ -4438,7 +5613,7 @@ function renderVehicleDetailMap(bus) {
 
       if (shouldAnimate) {
         STATE.vehicleDetailMap.setView([initialLat, initialLng], 16);
-        animateBusMarker(STATE.vehicleMarker, busLat, busLng, bus.route_code, 5000);
+        animateBusMarker(STATE.vehicleMarker, busLat, busLng, bus.route_code, 5000, snapped);
         STATE.vehicleDetailMap.panTo?.([busLat, busLng], { animate: true, duration: 5 });
       } else {
         STATE.vehicleDetailMap.setView([busLat, busLng], 16);
@@ -4459,12 +5634,13 @@ function renderVehicleDetailMap(bus) {
 }
 
 function renderVehicleDetailChart(bus) {
+  ensureHistoryIndexed();
   const containerW = $('vehicleTimelineChart')?.parentElement?.clientWidth || 700;
   const isMobile = containerW < 520;
   const height = isMobile ? 120 : 155;
   const chart = chartContext('vehicleTimelineChart', height);
   if (!chart) return;
-  const { canvas, ctx, width } = chart;
+  const { canvas, ctx, width, dpr } = chart;
   const padding = isMobile
     ? { top: 18, right: 10, bottom: 24, left: 34 }
     : { top: 20, right: 14, bottom: 28, left: 42 };
@@ -4479,26 +5655,23 @@ function renderVehicleDetailChart(bus) {
   const start = rolling
     ? Math.floor((range.end || Date.now()) / BUCKET_MS) * BUCKET_MS - lastIdx * BUCKET_MS
     : new Date(`${STATE.selectedDate}T00:00:00+08:00`).getTime();
-  const buckets = Array.from({ length: count }, (_, i) => ({
-    timestamp: start + i * BUCKET_MS,
-    label: formatTime(start + i * BUCKET_MS, true)
-  }));
+  const buckets = getCachedBuckets(start, count);
 
   const plate = bus.vehplate;
   const routeCode = bus.route_code;
   const color = routeColor(routeCode);
   const metric = STATE.vehicleDetailMetric || 'crowd';
 
-  // Vehicle-specific historical readings
-  const vehicleRows = (STATE.history24h.vehicleData || []).filter(r => r.vehplate === plate);
-  const routeRows = (STATE.history24h.routeData || []).filter(r => r.route_code === routeCode);
+  const vehicleRows = STATE.vehicleDataByPlate?.get(plate) || [];
+  const routeRows = STATE.routeDataByCode?.get(routeCode) || [];
 
-  const vehicleValues = Array(count).fill(null);
-  const vehicleOccupancies = Array(count).fill(null);
-  const routeValues = Array(count).fill(null);
-  const routeOccupancies = Array(count).fill(null);
+  const vehicleValues = new Array(count).fill(null);
+  const vehicleOccupancies = new Array(count).fill(null);
+  const routeValues = new Array(count).fill(null);
+  const routeOccupancies = new Array(count).fill(null);
 
-  for (const row of vehicleRows) {
+  for (let i = 0; i < vehicleRows.length; i++) {
+    const row = vehicleRows[i];
     const idx = Math.floor((row.bucket_ts - start) / BUCKET_MS);
     if (idx >= 0 && idx < count) {
       vehicleValues[idx] = numeric(row.avg_ridership);
@@ -4506,7 +5679,8 @@ function renderVehicleDetailChart(bus) {
     }
   }
 
-  for (const row of routeRows) {
+  for (let i = 0; i < routeRows.length; i++) {
+    const row = routeRows[i];
     const idx = Math.floor((row.bucket_ts - start) / BUCKET_MS);
     if (idx >= 0 && idx < count) {
       routeValues[idx] = numeric(row.avg_ridership);
@@ -4514,7 +5688,6 @@ function renderVehicleDetailChart(bus) {
     }
   }
 
-  // Include latest live observation into timeline if not yet in aggregated bucket
   const busLastTime = lastSeen(bus);
   if (busLastTime && busLastTime >= start && busLastTime < start + count * BUCKET_MS) {
     const liveIdx = Math.floor((busLastTime - start) / BUCKET_MS);
@@ -4526,158 +5699,179 @@ function renderVehicleDetailChart(bus) {
 
   const primaryData = metric === 'crowd' ? vehicleOccupancies : vehicleValues;
   const baselineData = metric === 'crowd' ? routeOccupancies : routeValues;
-  const observed = [...primaryData, ...baselineData].filter(v => v !== null);
+  let maxObserved = 0;
+  let obsCount = 0;
+  let sumVal = 0;
+  let maxIdx = -1;
+  let peakVal = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const p = primaryData[i];
+    const b = baselineData[i];
+    if (p !== null) {
+      obsCount++;
+      sumVal += p;
+      if (p > maxObserved) maxObserved = p;
+      if (p > peakVal) { peakVal = p; maxIdx = i; }
+    }
+    if (b !== null && b > maxObserved) maxObserved = b;
+  }
 
   const maxY = metric === 'crowd'
-    ? Math.max(100, Math.ceil(Math.max(0, ...observed) / 25) * 25)
-    : Math.max(10, Math.ceil(Math.max(0, ...observed) / 10) * 10);
+    ? Math.max(100, Math.ceil(maxObserved / 25) * 25)
+    : Math.max(10, Math.ceil(maxObserved / 10) * 10);
 
   const xAt = index => padding.left + (index / lastIdx) * chartW;
   const yAt = value => padding.top + chartH * (1 - value / maxY);
-
-  if (metric === 'crowd') {
-    for (const [from, to, zoneColor] of [
-      [0, 35, 'rgba(16,185,129,.07)'],
-      [35, 75, 'rgba(245,158,11,.07)'],
-      [75, maxY, 'rgba(239,68,68,.07)']
-    ]) {
-      ctx.fillStyle = zoneColor;
-      ctx.fillRect(padding.left, yAt(to), chartW, ((to - from) / maxY) * chartH);
-    }
-  }
-
   const themeColors = getChartThemeColors();
-  ctx.font = '10px sans-serif';
-  ctx.textAlign = 'right';
-  for (let tick = 0; tick <= 4; tick++) {
-    const val = (maxY * tick) / 4;
-    const y = yAt(val);
-    ctx.strokeStyle = themeColors.grid;
-    ctx.beginPath();
-    ctx.moveTo(padding.left, y);
-    ctx.lineTo(width - padding.right, y);
-    ctx.stroke();
-    ctx.fillStyle = themeColors.axisText;
-    const tickText = metric === 'crowd' ? `${numberLabel(val)}%` : `${Math.round(val)}`;
-    ctx.fillText(tickText, padding.left - 6, y + 3);
-  }
+  const useOffscreen = canUseOffscreenCanvas(ctx);
 
-  // Draw clean, readable in-chart legend at top
-  ctx.font = '10px sans-serif';
-  ctx.textAlign = 'left';
-  // Vehicle solid line legend
-  ctx.fillStyle = color;
-  ctx.fillRect(padding.left, 10, 14, 3);
-  ctx.fillStyle = themeColors.textMain;
-  ctx.fillText(`Bus ${plate}`, padding.left + 18, 14);
+  const drawBase = (bctx, skipHoveredDot) => {
+    if (metric === 'crowd') {
+      for (const [from, to, zoneColor] of [
+        [0, 35, 'rgba(16,185,129,.07)'],
+        [35, 75, 'rgba(245,158,11,.07)'],
+        [75, maxY, 'rgba(239,68,68,.07)']
+      ]) {
+        bctx.fillStyle = zoneColor;
+        bctx.fillRect(padding.left, yAt(to), chartW, ((to - from) / maxY) * chartH);
+      }
+    }
 
-  // Route dashed baseline legend
-  const legX = padding.left + 105;
-  ctx.strokeStyle = themeColors.textDim;
-  ctx.setLineDash([4, 2]);
-  ctx.beginPath();
-  ctx.moveTo(legX, 11);
-  ctx.lineTo(legX + 16, 11);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = themeColors.textMuted;
-  ctx.fillText(`Route ${routeCode} Avg`, legX + 22, 14);
+    bctx.font = '10px sans-serif';
+    bctx.textAlign = 'right';
+    for (let tick = 0; tick <= 4; tick++) {
+      const val = (maxY * tick) / 4;
+      const y = yAt(val);
+      bctx.strokeStyle = themeColors.grid;
+      bctx.beginPath();
+      bctx.moveTo(padding.left, y);
+      bctx.lineTo(width - padding.right, y);
+      bctx.stroke();
+      bctx.fillStyle = themeColors.axisText;
+      const tickText = metric === 'crowd' ? `${numberLabel(val)}%` : `${Math.round(val)}`;
+      bctx.fillText(tickText, padding.left - 6, y + 3);
+    }
 
-  const step = chartW < 380 ? Math.round(count / 3) : (chartW < 550 ? Math.round(count / 4) : Math.round(count / 6));
-  const endX = xAt(lastIdx);
-  const endLabel = isMobile ? formatTime(buckets[lastIdx].timestamp) : `${formatTime(buckets[lastIdx].timestamp)} SGT`;
-  const labelY = height - (isMobile ? 10 : 12);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = themeColors.textDim;
-  for (let i = 0; i < count; i += step) {
-    const x = xAt(i);
-    if (endX - x < 50) continue;
-    ctx.fillText(formatTime(buckets[i].timestamp), x, labelY);
-  }
-  ctx.textAlign = 'right';
-  ctx.fillText(endLabel, endX, labelY);
+    bctx.font = '10px sans-serif';
+    bctx.textAlign = 'left';
+    bctx.fillStyle = color;
+    bctx.fillRect(padding.left, 10, 14, 3);
+    bctx.fillStyle = themeColors.textMain;
+    bctx.fillText(`Bus ${plate}`, padding.left + 18, 14);
 
-  // Route baseline (dashed reference line)
-  ctx.strokeStyle = themeColors.isLight ? '#94a3b8' : '#475569';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([4, 3]);
-  ctx.beginPath();
-  let prev = false;
-  baselineData.forEach((val, i) => {
-    if (val === null) { prev = false; return; }
-    if (prev) ctx.lineTo(xAt(i), yAt(val)); else ctx.moveTo(xAt(i), yAt(val));
-    prev = true;
-  });
-  ctx.stroke();
-  ctx.setLineDash([]);
+    const legX = padding.left + 105;
+    bctx.strokeStyle = themeColors.textDim;
+    bctx.setLineDash([4, 2]);
+    bctx.beginPath();
+    bctx.moveTo(legX, 11);
+    bctx.lineTo(legX + 16, 11);
+    bctx.stroke();
+    bctx.setLineDash([]);
+    bctx.fillStyle = themeColors.textMuted;
+    bctx.fillText(`Route ${routeCode} Avg`, legX + 22, 14);
 
-  // Vehicle-specific primary curve
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  prev = false;
-  primaryData.forEach((val, i) => {
-    if (val === null) { prev = false; return; }
-    if (prev) ctx.lineTo(xAt(i), yAt(val)); else ctx.moveTo(xAt(i), yAt(val));
-    prev = true;
-  });
-  ctx.stroke();
+    const step = chartW < 380 ? Math.round(count / 3) : (chartW < 550 ? Math.round(count / 4) : Math.round(count / 6));
+    const endX = xAt(lastIdx);
+    const endLabel = isMobile ? formatTime(buckets[lastIdx].timestamp) : `${formatTime(buckets[lastIdx].timestamp)} SGT`;
+    const labelY = height - (isMobile ? 10 : 12);
+    bctx.textAlign = 'center';
+    bctx.fillStyle = themeColors.textDim;
+    for (let i = 0; i < count; i += step) {
+      const x = xAt(i);
+      if (endX - x < 50) continue;
+      bctx.fillText(formatTime(buckets[i].timestamp), x, labelY);
+    }
+    bctx.textAlign = 'right';
+    bctx.fillText(endLabel, endX, labelY);
 
-  const validVehicleData = primaryData.filter(v => v !== null);
-  // Only plot individual marker dots along the line when readings are sparse (<= 25),
-  // avoiding visual noise/clumping when dense observations (hundreds of points) are present.
-  if (validVehicleData.length <= 25) {
-    const baseR = validVehicleData.length < 10 ? 3.5 : 2.5;
-    ctx.fillStyle = color;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    primaryData.forEach((val, i) => {
-      if (val === null || STATE.vehicleHoveredIndex === i) return;
-      const x = xAt(i), y = yAt(val);
-      ctx.moveTo(x + baseR, y);
-      ctx.arc(x, y, baseR, 0, Math.PI * 2);
-    });
-    ctx.fill();
-    ctx.stroke();
-  }
+    bctx.strokeStyle = themeColors.isLight ? '#94a3b8' : '#475569';
+    bctx.lineWidth = 1.5;
+    bctx.setLineDash([4, 3]);
+    bctx.beginPath();
+    let prev = false;
+    for (let i = 0; i < count; i++) {
+      const val = baselineData[i];
+      if (val === null) { prev = false; continue; }
+      if (prev) bctx.lineTo(xAt(i), yAt(val)); else bctx.moveTo(xAt(i), yAt(val));
+      prev = true;
+    }
+    bctx.stroke();
+    bctx.setLineDash([]);
 
-  if (STATE.vehicleHoveredIndex !== null && primaryData[STATE.vehicleHoveredIndex] !== null && primaryData[STATE.vehicleHoveredIndex] !== undefined) {
-    const i = STATE.vehicleHoveredIndex;
-    ctx.beginPath();
-    ctx.arc(xAt(i), yAt(primaryData[i]), 5.5, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.5;
-    ctx.fill();
-    ctx.stroke();
-  }
+    bctx.strokeStyle = color;
+    bctx.lineWidth = 2.5;
+    bctx.beginPath();
+    prev = false;
+    for (let i = 0; i < count; i++) {
+      const val = primaryData[i];
+      if (val === null) { prev = false; continue; }
+      if (prev) bctx.lineTo(xAt(i), yAt(val)); else bctx.moveTo(xAt(i), yAt(val));
+      prev = true;
+    }
+    bctx.stroke();
 
-  const hasVehicleData = primaryData.some(v => v !== null);
-  if (!hasVehicleData) {
-    ctx.fillStyle = '#94a3b8';
-    ctx.textAlign = 'center';
-    ctx.font = '13px sans-serif';
-    ctx.fillText(`No 24-hour readings recorded for ${plate} yet.`, padding.left + chartW / 2, padding.top + chartH / 2);
+    if (obsCount <= 25) {
+      const baseR = obsCount < 10 ? 3.5 : 2.5;
+      bctx.fillStyle = color;
+      bctx.strokeStyle = '#ffffff';
+      bctx.lineWidth = 1.2;
+      bctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const val = primaryData[i];
+        if (val === null || (skipHoveredDot && STATE.vehicleHoveredIndex === i)) continue;
+        const x = xAt(i), y = yAt(val);
+        bctx.moveTo(x + baseR, y);
+        bctx.arc(x, y, baseR, 0, Math.PI * 2);
+      }
+      bctx.fill();
+      bctx.stroke();
+    }
+
+    if (!obsCount) {
+      bctx.fillStyle = '#94a3b8';
+      bctx.textAlign = 'center';
+      bctx.font = '13px sans-serif';
+      bctx.fillText(`No 24-hour readings recorded for ${plate} yet.`, padding.left + chartW / 2, padding.top + chartH / 2);
+    }
+  };
+
+  if (useOffscreen) {
+    const cacheKey = [
+      width, height, dpr, themeColors.isLight ? 1 : 0, objId(STATE.history24h),
+      STATE._dataVersion || 0, vehicleRows.length, plate, routeCode, metric,
+      STATE.timeMode, STATE.selectedDate, start, busLastTime || 0, bus.ridership ?? '', bus.occupancy ?? ''
+    ].join('|');
+    const baseCanvas = getOrRenderBaseLayer(canvas, width, height, dpr, cacheKey, bctx => drawBase(bctx, false));
+    ctx.drawImage(baseCanvas, 0, 0, width, height);
+  } else {
+    drawBase(ctx, true);
   }
 
   if (STATE.vehicleHoveredIndex !== null) {
+    const i = STATE.vehicleHoveredIndex;
+    if (primaryData[i] !== null && primaryData[i] !== undefined) {
+      ctx.beginPath();
+      ctx.arc(xAt(i), yAt(primaryData[i]), 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.strokeStyle = '#94a3b8';
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
-    ctx.moveTo(xAt(STATE.vehicleHoveredIndex), padding.top);
-    ctx.lineTo(xAt(STATE.vehicleHoveredIndex), padding.top + chartH);
+    ctx.moveTo(xAt(i), padding.top);
+    ctx.lineTo(xAt(i), padding.top + chartH);
     ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  const avgVal = validVehicleData.length ? validVehicleData.reduce((a, b) => a + b, 0) / validVehicleData.length : null;
-  const maxIdx = validVehicleData.length ? primaryData.indexOf(Math.max(...validVehicleData)) : -1;
+  const avgVal = obsCount ? sumVal / obsCount : null;
   const peakTime = maxIdx >= 0 ? buckets[maxIdx]?.label : null;
-  const peakVal = maxIdx >= 0 ? primaryData[maxIdx] : null;
-  const obsCount = validVehicleData.length;
+  const peakOut = maxIdx >= 0 ? peakVal : null;
 
-  setText('vehicleStatPeak', `Peak: ${peakTime ? `${peakTime} SGT (${metric === 'crowd' ? percentLabel(peakVal) : `${numberLabel(peakVal)} pax`})` : 'No data'}`);
+  setText('vehicleStatPeak', `Peak: ${peakTime ? `${peakTime} SGT (${metric === 'crowd' ? percentLabel(peakOut) : `${numberLabel(peakOut)} pax`})` : 'No data'}`);
   setText('vehicleStatAvg', `24h Bus Avg: ${metric === 'crowd' ? percentLabel(avgVal) : `${numberLabel(avgVal)} pax`}`);
   setText('vehicleStatActiveCount', `Observed: ${obsCount} interval${obsCount === 1 ? '' : 's'}`);
 
@@ -4685,12 +5879,13 @@ function renderVehicleDetailChart(bus) {
 }
 
 function renderVehicleHourlyBarChart(bus) {
+  ensureHistoryIndexed();
   const containerW = $('vehicleHourlyBarChart')?.parentElement?.clientWidth || 700;
   const isMobile = containerW < 520;
   const height = isMobile ? 55 : 65;
   const chart = chartContext('vehicleHourlyBarChart', height);
   if (!chart) return;
-  const { canvas, ctx, width } = chart;
+  const { canvas, ctx, width, dpr } = chart;
   const padding = isMobile
     ? { top: 6, right: 10, bottom: 16, left: 30 }
     : { top: 8, right: 14, bottom: 18, left: 36 };
@@ -4699,25 +5894,25 @@ function renderVehicleHourlyBarChart(bus) {
   if (chartW <= 0 || chartH <= 0) return;
 
   const plate = bus.vehplate;
-  const vehicleRows = (STATE.history24h.vehicleData || []).filter(r => r.vehplate === plate);
+  const vehicleRows = STATE.vehicleDataByPlate?.get(plate) || [];
 
-  const hourlySums = Array(24).fill(0);
-  const hourlyWeights = Array(24).fill(0);
-  const hourlyCounts = Array(24).fill(0);
+  const hourlySums = new Float64Array(24);
+  const hourlyWeights = new Float64Array(24);
+  const hourlyCounts = new Array(24).fill(0);
 
-  for (const row of vehicleRows) {
+  for (let i = 0; i < vehicleRows.length; i++) {
+    const row = vehicleRows[i];
     if (row.avg_occupancy_pct === null || row.avg_occupancy_pct === undefined) continue;
-    const hour = new Date(row.bucket_ts + 8 * 3600 * 1000).getUTCHours();
+    const hour = new Date(row.bucket_ts + SG_OFFSET_MS).getUTCHours();
     const weight = row.sample_count || 1;
     hourlySums[hour] += row.avg_occupancy_pct * weight;
     hourlyWeights[hour] += weight;
     hourlyCounts[hour] += 1;
   }
 
-  // Include latest live bus reading if not yet bucketed
   const busLastTime = lastSeen(bus);
   if (busLastTime && bus.occupancy !== null && bus.occupancy !== undefined) {
-    const liveHour = new Date(busLastTime + 8 * 3600 * 1000).getUTCHours();
+    const liveHour = new Date(busLastTime + SG_OFFSET_MS).getUTCHours();
     if (hourlyCounts[liveHour] === 0) {
       hourlySums[liveHour] += Math.round(bus.occupancy * 100);
       hourlyWeights[liveHour] += 1;
@@ -4725,86 +5920,132 @@ function renderVehicleHourlyBarChart(bus) {
     }
   }
 
-  const hourlyValues = Array(24).fill(null);
+  const hourlyValues = new Array(24).fill(null);
+  let maxVal = 0;
+  let observedCount = 0;
+  let observedSum = 0;
+  let peakH = -1;
+  let peakHourVal = -Infinity;
   for (let h = 0; h < 24; h++) {
     if (hourlyWeights[h] > 0) {
-      hourlyValues[h] = Math.round(hourlySums[h] / hourlyWeights[h]);
+      const val = Math.round(hourlySums[h] / hourlyWeights[h]);
+      hourlyValues[h] = val;
+      observedCount++;
+      observedSum += val;
+      if (val > maxVal) maxVal = val;
+      if (val > peakHourVal) { peakHourVal = val; peakH = h; }
     }
   }
 
-  const observed = hourlyValues.filter(v => v !== null);
-  const maxY = Math.max(100, Math.ceil(Math.max(0, ...observed) / 25) * 25);
+  const maxY = Math.max(100, Math.ceil(maxVal / 25) * 25);
   const themeColors = getChartThemeColors();
-  ctx.font = '9px sans-serif';
-  ctx.textAlign = 'right';
-  const tickSteps = 2;
-  for (let i = 0; i <= tickSteps; i++) {
-    const val = (maxY * i) / tickSteps;
-    const y = padding.top + chartH * (1 - i / tickSteps);
-    ctx.strokeStyle = themeColors.grid;
-    ctx.beginPath();
-    ctx.moveTo(padding.left, y);
-    ctx.lineTo(width - padding.right, y);
-    ctx.stroke();
-    ctx.fillStyle = themeColors.axisText;
-    ctx.fillText(`${numberLabel(val)}%`, padding.left - 4, y + 3);
-  }
-
   const slotW = chartW / 24;
   const barW = Math.max(5, slotW * 0.65);
+  const step = chartW < 500 ? 3 : chartW < 750 ? 2 : 1;
+  const useOffscreen = canUseOffscreenCanvas(ctx);
 
-  for (let hour = 0; hour < 24; hour++) {
-    const x = padding.left + hour * slotW;
-    const barX = x + (slotW - barW) / 2;
-    const isHovered = STATE.vehicleHourlyHoveredIndex === hour;
-
-    if (isHovered) {
-      ctx.fillStyle = themeColors.hoverSlot;
-      ctx.fillRect(x, padding.top, slotW, chartH);
+  const drawStaticBase = (bctx, drawHoverDirect) => {
+    bctx.font = '9px sans-serif';
+    bctx.textAlign = 'right';
+    const tickSteps = 2;
+    for (let i = 0; i <= tickSteps; i++) {
+      const val = (maxY * i) / tickSteps;
+      const y = padding.top + chartH * (1 - i / tickSteps);
+      bctx.strokeStyle = themeColors.grid;
+      bctx.beginPath();
+      bctx.moveTo(padding.left, y);
+      bctx.lineTo(width - padding.right, y);
+      bctx.stroke();
+      bctx.fillStyle = themeColors.axisText;
+      bctx.fillText(`${numberLabel(val)}%`, padding.left - 4, y + 3);
     }
 
+    for (let hour = 0; hour < 24; hour++) {
+      const x = padding.left + hour * slotW;
+      const barX = x + (slotW - barW) / 2;
+      const isHovered = STATE.vehicleHourlyHoveredIndex === hour;
+
+      if (drawHoverDirect) {
+        if (isHovered) {
+          bctx.fillStyle = themeColors.hoverSlot;
+          bctx.fillRect(x, padding.top, slotW, chartH);
+        }
+        bctx.textAlign = 'center';
+        bctx.fillStyle = isHovered ? themeColors.hoverText : themeColors.textDim;
+        if (hour % step === 0) {
+          bctx.fillText(String(hour).padStart(2, '0'), barX + barW / 2, height - 3);
+        }
+      }
+
+      const val = hourlyValues[hour];
+      if (val === null) {
+        bctx.textAlign = 'center';
+        bctx.fillStyle = themeColors.nullDot;
+        bctx.fillText('·', barX + barW / 2, padding.top + chartH - 4);
+        continue;
+      }
+
+      const barH = val === 0 ? 5 : Math.max(5, (val / maxY) * chartH);
+      const barY = padding.top + chartH - barH;
+      bctx.fillStyle = crowd(val).color;
+      bctx.fillRect(barX, barY, barW, barH);
+
+      if (drawHoverDirect && isHovered) {
+        bctx.strokeStyle = themeColors.hoverStroke;
+        bctx.lineWidth = 1.5;
+        bctx.strokeRect(barX, barY, barW, barH);
+      }
+    }
+
+    if (!observedCount) {
+      bctx.fillStyle = themeColors.textMuted;
+      bctx.textAlign = 'center';
+      bctx.font = '13px sans-serif';
+      bctx.fillText(`No hourly occupancy readings recorded for ${plate} in this window.`, padding.left + chartW / 2, padding.top + chartH / 2);
+    }
+  };
+
+  if (useOffscreen) {
+    const cacheKey = [
+      width, height, dpr, themeColors.isLight ? 1 : 0, objId(STATE.history24h),
+      STATE._dataVersion || 0, vehicleRows.length, plate, busLastTime || 0, bus.occupancy ?? ''
+    ].join('|');
+    const baseCanvas = getOrRenderBaseLayer(canvas, width, height, dpr, cacheKey, bctx => drawStaticBase(bctx, false));
+    ctx.drawImage(baseCanvas, 0, 0, width, height);
+
+    ctx.font = '9px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillStyle = isHovered ? themeColors.hoverText : themeColors.textDim;
-    const step = chartW < 500 ? 3 : chartW < 750 ? 2 : 1;
-    if (hour % step === 0) {
+    const hoveredHour = STATE.vehicleHourlyHoveredIndex;
+    for (let hour = 0; hour < 24; hour += step) {
+      const barX = padding.left + hour * slotW + (slotW - barW) / 2;
+      ctx.fillStyle = hoveredHour === hour ? themeColors.hoverText : themeColors.textDim;
       ctx.fillText(String(hour).padStart(2, '0'), barX + barW / 2, height - 3);
     }
-
-    const val = hourlyValues[hour];
-    if (val === null) {
-      ctx.fillStyle = themeColors.nullDot;
-      ctx.fillText('·', barX + barW / 2, padding.top + chartH - 4);
-      continue;
+    if (hoveredHour !== null && hoveredHour >= 0 && hoveredHour < 24) {
+      const x = padding.left + hoveredHour * slotW;
+      const barX = x + (slotW - barW) / 2;
+      ctx.fillStyle = themeColors.hoverSlot;
+      ctx.fillRect(x, padding.top, slotW, chartH);
+      const val = hourlyValues[hoveredHour];
+      if (val !== null) {
+        const barH = val === 0 ? 5 : Math.max(5, (val / maxY) * chartH);
+        const barY = padding.top + chartH - barH;
+        ctx.fillStyle = crowd(val).color;
+        ctx.fillRect(barX, barY, barW, barH);
+        ctx.strokeStyle = themeColors.hoverStroke;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(barX, barY, barW, barH);
+      }
     }
-
-    // For 0% occupancy (empty bus), draw a clean baseline pill
-    const barH = val === 0 ? 5 : Math.max(5, (val / maxY) * chartH);
-    const barY = padding.top + chartH - barH;
-    ctx.fillStyle = crowd(val).color;
-    ctx.fillRect(barX, barY, barW, barH);
-
-    if (isHovered) {
-      ctx.strokeStyle = themeColors.hoverStroke;
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(barX, barY, barW, barH);
-    }
+  } else {
+    drawStaticBase(ctx, true);
   }
 
-  if (!observed.length) {
-    ctx.fillStyle = themeColors.textMuted;
-    ctx.textAlign = 'center';
-    ctx.font = '13px sans-serif';
-    ctx.fillText(`No hourly occupancy readings recorded for ${plate} in this window.`, padding.left + chartW / 2, padding.top + chartH / 2);
-  }
-
-  // Update hourly summary stats
-  if (observed.length) {
-    const maxVal = Math.max(...observed);
-    const peakH = hourlyValues.indexOf(maxVal);
-    const avgVal = Math.round(observed.reduce((a, b) => a + b, 0) / observed.length);
-    setText('vehicleHourlyPeak', `Peak Hour: ${String(peakH).padStart(2, '0')}:00 SGT (${percentLabel(maxVal)})`);
+  if (observedCount) {
+    const avgVal = Math.round(observedSum / observedCount);
+    setText('vehicleHourlyPeak', `Peak Hour: ${String(peakH).padStart(2, '0')}:00 SGT (${percentLabel(peakHourVal)})`);
     setText('vehicleHourlyAvg', `Active Avg: ${percentLabel(avgVal)}`);
-    setText('vehicleHourlyActiveHours', `Operating: ${observed.length} of 24 hrs`);
+    setText('vehicleHourlyActiveHours', `Operating: ${observedCount} of 24 hrs`);
   } else {
     setText('vehicleHourlyPeak', 'Peak Hour: No data');
     setText('vehicleHourlyAvg', 'Active Avg: No data');
@@ -5060,16 +6301,38 @@ function setupVehicleDashboardInteractivity() {
 
 function setupTabs() {
   const tabs = [...document.querySelectorAll('.tab-btn')];
+  const mapTabBtn = tabs.find(b => b.dataset.tab === 'tab-map');
+  if (mapTabBtn) {
+    const warmLeaflet = () => {
+      ensureLeafletStyles();
+      ensureLeafletLoaded();
+    };
+    mapTabBtn.addEventListener('pointerenter', warmLeaflet, { once: true });
+    mapTabBtn.addEventListener('focus', warmLeaflet, { once: true });
+  }
   tabs.forEach(button => button.addEventListener('click', () => {
     STATE.currentTab = button.dataset.tab;
     tabs.forEach(tab => { tab.classList.toggle('active', tab === button); tab.setAttribute('aria-selected', String(tab === button)); tab.tabIndex = tab === button ? 0 : -1; });
     document.querySelectorAll('.tab-content').forEach(panel => panel.classList.toggle('active', panel.id === STATE.currentTab));
     if (STATE.currentTab === 'tab-map') {
-      initMapIfNeeded();
-      STATE.leafletMap?.invalidateSize();
       updateMapBusSelectDropdown();
       updateMapStopSelectDropdown();
-      renderMapBuses();
+      ensureLeafletStyles();
+      if (typeof L !== 'undefined') {
+        initMapIfNeeded();
+        STATE.leafletMap?.invalidateSize();
+        renderMapBuses();
+      } else {
+        ensureLeafletLoaded().then(loaded => {
+          if (loaded && STATE.currentTab === 'tab-map') {
+            initMapIfNeeded();
+            STATE.leafletMap?.invalidateSize();
+            renderMapBuses();
+          } else if (!loaded) {
+            initLeafletMap();
+          }
+        });
+      }
     }
     if (STATE.currentTab === 'tab-24h') {
       renderTimelineChart();
@@ -5129,7 +6392,7 @@ function setupFilters() {
   $('selectMapStop')?.addEventListener('change', event => {
     STATE.selectedMapStop = event.target.value;
     if (STATE.selectedMapStop === 'all') return;
-    const stop = NUS_BUS_STOPS.find(s => s.code === STATE.selectedMapStop || s.name === STATE.selectedMapStop);
+    const stop = getStopByCodeOrName(STATE.selectedMapStop);
     if (stop && STATE.leafletMap) {
       STATE.leafletMap.setView([stop.lat, stop.lng], 17);
       const marker = STATE.stopMarkers.find(m => m.stopCode === stop.code || m.stopName === stop.name);
@@ -5139,6 +6402,9 @@ function setupFilters() {
   $('selectTimelineVehicle')?.addEventListener('change', event => {
     STATE.selectedTimelineVehicle = event.target.value;
     renderTimelineChart();
+    if (STATE.selectedTimelineVehicle !== 'all' && isCompactHistory(STATE.history24h)) {
+      fetchVehicleHistory24h(STATE.selectedTimelineVehicle);
+    }
   });
   $('selectMapCrowd').addEventListener('change', event => { STATE.mapCrowdFilter = event.target.value; renderMapBuses(); });
   $('checkShowRouteHighlights').addEventListener('change', event => { STATE.mapShowHighlights = event.target.checked; renderRouteTraceOnMap(true); });
@@ -5162,22 +6428,13 @@ function setupFilters() {
 }
 
 function setupActionButtons() {
-  const pollNow = async () => {
-    if (STATE.polling) return;
-    STATE.polling = true; renderStatus();
-    try {
-      const endpoint = STATE.adminToken ? '/api/poll-now' : '/api/cron';
-      const options = STATE.adminToken ? { method: 'POST' } : {};
-      const data = await requestJson(endpoint, options);
-      showAction(`Live collection complete: ${numberLabel(data.recordsCount ?? data.polledCount)} vehicle readings.`);
-    } catch (error) { showAction(`Collection failed: ${error.message}`, true); }
-    finally { STATE.polling = false; if (STATE.refreshPromise) await STATE.refreshPromise; await refreshAllData({ forceAll: true }); }
-  };
   $('btnCloseBanner')?.addEventListener('click', () => { $('connectionBanner').hidden = true; });
   let resizeFrame;
   window.addEventListener('resize', () => {
     cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => {
-      renderTimelineChart(); renderHourlyBarChart(); STATE.leafletMap?.invalidateSize();
+      if (STATE.currentTab === 'tab-24h') renderTimelineChart();
+      else if (STATE.currentTab === 'tab-optimizer') renderHourlyBarChart();
+      else if (STATE.currentTab === 'tab-map') STATE.leafletMap?.invalidateSize();
       if (STATE.selectedVehiclePlate && $('vehicleDashboardModal') && !$('vehicleDashboardModal').hidden) {
         const bus = STATE.allFleet.find(b => b.vehplate === STATE.selectedVehiclePlate) ||
                     STATE.liveBuses.find(b => b.vehplate === STATE.selectedVehiclePlate);
@@ -5194,14 +6451,24 @@ function setupActionButtons() {
 document.addEventListener('DOMContentLoaded', async () => {
   setupThemeControls();
   setupTabs(); setupFilters(); setupActionButtons(); setupChartInteractivity(); setupVehicleDashboardInteractivity();
+  if (tryHydrateBootCache()) {
+    updateLiveStopsCrowdReadings(STATE.liveBuses);
+    renderAll();
+  }
   await refreshAllData();
+  let lastStaleState = telemetryStale();
   setInterval(() => { if (!document.hidden) refreshAllData(); }, 60000);
   setInterval(() => {
     if (!document.hidden) {
       renderCountdown();
       checkAutoRefresh();
-      if (telemetryStale()) { renderStatus(); renderSummaryCards(); }
+      const staleNow = telemetryStale();
+      if (staleNow !== lastStaleState) {
+        lastStaleState = staleNow;
+        renderStatus();
+        renderSummaryCards();
+      }
     }
   }, 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAllData({ forceAll: true }); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAllData(); });
 });

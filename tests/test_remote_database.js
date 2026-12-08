@@ -12,6 +12,7 @@ const { RemoteBusDatabase, createClientFromPool } = await import('../src/remote_
 const { BusCollector } = await import('../src/collector.js');
 const { createRequestHandler } = await import('../src/server.js');
 const { getCutoffTimestamp, runCleanup } = await import('../scripts/cleanup.js');
+const { getCronJobStatus } = await import('../src/cron_job_sync.js');
 
 const DAY_MS = 86400000;
 const SINGAPORE_OFFSET = 8 * 3600000;
@@ -503,8 +504,9 @@ test('optimizations: getSettings batches queries, foreign key index exists, and 
   const { db } = durableDatabase(t);
   await db.ready();
 
-  const indexes = await db.rows("SELECT indexname AS name FROM pg_indexes WHERE tablename = 'snapshots' AND indexname = 'idx_snapshots_poll_batch'");
-  assert.equal(indexes.length, 1, 'Index idx_snapshots_poll_batch should exist');
+  const indexes = await db.rows("SELECT indexname AS name, indexdef FROM pg_indexes WHERE tablename = 'snapshots'");
+  assert.ok(indexes.some(idx => /poll_batch_id/.test(idx.indexdef || '')), 'Composite unique index should cover poll_batch_id');
+  assert.ok(!indexes.some(idx => idx.name === 'idx_snapshots_route_time'), 'Unused idx_snapshots_route_time should not exist');
 
   await db.setSetting('test_key_1', 'val1');
   await db.setSetting('test_key_2', 'val2');
@@ -565,4 +567,385 @@ test('Singapore timezone helper functions target Asia/Singapore and execute on e
   assert.ok(helperSql.some(sql => sql.includes('sg_date') && sql.includes("AT TIME ZONE 'Asia/Singapore'")));
   assert.ok(helperSql.some(sql => sql.includes('sg_time_str') && sql.includes("AT TIME ZONE 'Asia/Singapore'")));
   assert.ok(helperSql.every(sql => !sql.includes("'+8'")), 'Must never use POSIX +8 offset which inverts to UTC-8 in PostgreSQL');
+});
+
+test('multi-row chunked recordPoll commits >500 rows, rolls back failures, and matches compact history', async t => {
+  const mem = createPgMemDb();
+  const { Pool } = mem.adapters.createPg();
+  const pool = new Pool();
+  const baseClient = createClientFromPool(pool);
+  let schemaInitialized = false;
+  let injectChunk2Failure = false;
+  const client = {
+    ...baseClient,
+    async batch(statements) {
+      if (schemaInitialized) {
+        const backup = mem.backup();
+        try {
+          if (injectChunk2Failure) {
+            await baseClient.batch(statements.slice(0, 2));
+            throw new Error('Simulated chunk-2 write failure');
+          }
+          return await baseClient.batch(statements);
+        } catch (err) {
+          try { backup.restore(); } catch {}
+          throw err;
+        }
+      }
+      const res = await baseClient.batch(statements);
+      schemaInitialized = true;
+      return res;
+    }
+  };
+  const db = new RemoteBusDatabase({ client });
+  t.after(() => db.close());
+  await db.ready();
+
+  const pollTs = Date.UTC(2026, 8, 10, 12, 0, 0);
+  const largeBatch = Array.from({ length: 550 }, (_, i) =>
+    bus(`PC${2000 + i}A`, {
+      route_code: i % 2 === 0 ? 'A1' : 'D1',
+      lat: 1.295, lng: 103.772, speed: 20, capacity: 80, ridership: 16, occupancy: 0.2
+    })
+  );
+  await db.recordPoll(largeBatch, pollTs);
+  assert.equal(await db.getTotalSnapshotsCount(), 550);
+
+  // Execute chunk 1 in the transaction, then fail on chunk 2 inside the DB client to prove atomicity
+  const batch2 = Array.from({ length: 550 }, (_, i) =>
+    bus(`PE${3000 + i}A`, {
+      route_code: 'A1', lat: 1.295, lng: 103.772, speed: 20, capacity: 80, ridership: 10, occupancy: 0.1
+    })
+  );
+  injectChunk2Failure = true;
+  await assert.rejects(() => db.recordPoll(batch2, pollTs + 60000), /Simulated chunk-2 write failure/);
+  injectChunk2Failure = false;
+  assert.equal(await db.getTotalSnapshotsCount(), 550, 'Rolled back multi-chunk failure must leave snapshot count unchanged');
+
+  const full = await db.get24HourHistory(pollTs - 60000, pollTs + 60000);
+  const compact = await db.get24HourHistoryCompact(pollTs - 60000, pollTs + 60000);
+  assert.equal(compact.compact, true);
+  assert.equal(compact.campus.length, full.campusData.length);
+  assert.equal(compact.campus[0][0], full.campusData[0].bucket_ts);
+  assert.equal(compact.campus[0][1], full.campusData[0].avg_ridership);
+  assert.equal(compact.campus[0][2], full.campusData[0].avg_occupancy_pct);
+  assert.equal(compact.routeBuckets.A1.length, full.routeData.filter(r => r.route_code === 'A1').length);
+  assert.equal(compact.vehicleDutyByDate.PC2000A['2026-09-10'], 1);
+});
+
+test('cron_job_sync enforces maxWaitMs cap, coalesces concurrent calls, and caches within TTL', async () => {
+  let resolveSlow;
+  let fetchCalls = 0;
+  const slowPromise = new Promise(r => { resolveSlow = r; });
+  const startMs = Date.now();
+  const timedOut = await getCronJobStatus(
+    { CRONJOB_API_KEY: 'test-key' },
+    {
+      maxWaitMs: 30,
+      fetchFn: () => {
+        fetchCalls++;
+        return slowPromise;
+      }
+    }
+  );
+  assert.equal(timedOut, null);
+  assert.ok(Date.now() - startMs < 200, 'maxWaitMs should prevent blocking on slow cron-job API');
+  assert.equal(fetchCalls, 1);
+
+  resolveSlow({
+    ok: true,
+    json: async () => ({
+      jobs: [{ jobId: 42, enabled: true, url: 'https://example.com/api/cron', title: 'Poll', nextExecution: 1700000100, lastExecution: 1700000040, lastStatus: 1, lastDuration: 250 }]
+    })
+  });
+  await new Promise(r => setTimeout(r, 20));
+
+  const [a, b] = await Promise.all([
+    getCronJobStatus({ CRONJOB_API_KEY: 'test-key' }, { fetchFn: () => { fetchCalls++; throw new Error('Should hit TTL cache'); } }),
+    getCronJobStatus({ CRONJOB_API_KEY: 'test-key' }, { fetchFn: () => { fetchCalls++; throw new Error('Should hit TTL cache'); } })
+  ]);
+  assert.equal(fetchCalls, 1);
+  assert.equal(a.jobId, 42);
+  assert.equal(b.jobId, 42);
+});
+
+test('initSchema PG fast-path detects UTC sg_time_iso helper and skips DDL; totalSnapshots reads count+bounds atomically', async t => {
+  const executedSql = [];
+  const pgClient = {
+    async execute(query) {
+      const sql = typeof query === 'string' ? query : query.sql;
+      executedSql.push(sql);
+      if (sql.includes('pg_catalog.pg_attribute')) {
+        if (sql.includes('pg_catalog.pg_proc')) {
+          assert.ok(sql.includes("p.proname = 'sg_time_iso' AND p.prosrc LIKE '%UTC%'"));
+        }
+        const rows = [
+          ...['key', 'value'].map(col => ({ kind: 'col', table_name: 'settings', column_name: col })),
+          ...['id', 'timestamp', 'records_count', 'source_provider', 'data_coverage', 'monitored_stops'].map(col => ({ kind: 'col', table_name: 'poll_batches', column_name: col })),
+          ...['id', 'poll_batch_id', 'timestamp', 'time_iso', 'time_str', 'route_code', 'vehplate',
+            'lat', 'lng', 'speed', 'capacity', 'crowd_level', 'occupancy', 'ridership'].map(col => ({ kind: 'col', table_name: 'snapshots', column_name: col })),
+          ...['id', 'version'].map(col => ({ kind: 'col', table_name: 'bus_schema_version', column_name: col })),
+          ...(sql.includes('pg_catalog.pg_proc')
+            ? ['sg_time_str', 'sg_time_iso', 'sg_date', 'sg_hour'].map(p => ({ kind: 'proc', table_name: p, column_name: '' }))
+            : [])
+        ];
+        return { rows };
+      }
+      if (sql.includes('SELECT id, version FROM bus_schema_version')) {
+        return { rows: [{ id: 1, version: 4 }] };
+      }
+      if (sql.includes('FROM pg_catalog.pg_proc')) {
+        assert.ok(sql.includes("p.proname = 'sg_time_iso' AND p.prosrc LIKE '%UTC%'"));
+        return {
+          rows: [
+            { proname: 'sg_time_str' },
+            { proname: 'sg_time_iso' },
+            { proname: 'sg_date' },
+            { proname: 'sg_hour' }
+          ]
+        };
+      }
+      if (sql.includes("SELECT value FROM settings WHERE key = 'snapshots_count_meta'")) {
+        return { rows: [{ meta: null, min_id: 1, max_id: 2, has_future: false }] };
+      }
+      if (sql.includes('COUNT(*)::integer AS count') && sql.includes('AS min_id') && sql.includes('AS max_id')) {
+        return { rows: [{ count: 123, min_id: 1, max_id: 3, has_future: false }] };
+      }
+      return { rows: [], rowsAffected: 0 };
+    },
+    async batch() { return []; },
+    close() {}
+  };
+
+  const db = new RemoteBusDatabase({ client: pgClient, pgFastPath: true });
+  t.after(() => db.close());
+  await db.ready();
+
+  assert.equal(executedSql.filter(s => s.includes('CREATE OR REPLACE FUNCTION')).length, 0);
+  const total = await db.getTotalSnapshotsCount();
+  assert.equal(total, 123);
+  const persisted = executedSql.find(s => s.includes('INSERT INTO settings'));
+  assert.ok(persisted, 'Expected atomic baseline count and maxBatchId to be persisted');
+});
+
+test('PG fast-path single-statement UNNEST recordPoll uses 1 query and propagates constraint errors without fallback', async t => {
+  const executed = [];
+  let shouldThrowUnique = false;
+  const pgClient = {
+    async execute(query) {
+      const sql = typeof query === 'string' ? query : query.sql;
+      const args = typeof query === 'string' ? [] : (query.args || []);
+      executed.push({ sql, args });
+      if (sql.includes('pg_catalog.pg_attribute')) {
+        return {
+          rows: [
+            ...['key', 'value'].map(col => ({ kind: 'col', table_name: 'settings', column_name: col })),
+            ...['id', 'timestamp', 'records_count', 'source_provider', 'data_coverage', 'monitored_stops'].map(col => ({ kind: 'col', table_name: 'poll_batches', column_name: col })),
+            ...['id', 'poll_batch_id', 'timestamp', 'time_iso', 'time_str', 'route_code', 'vehplate',
+              'lat', 'lng', 'speed', 'capacity', 'crowd_level', 'occupancy', 'ridership'].map(col => ({ kind: 'col', table_name: 'snapshots', column_name: col })),
+            ...['id', 'version'].map(col => ({ kind: 'col', table_name: 'bus_schema_version', column_name: col })),
+            ...['sg_time_str', 'sg_time_iso', 'sg_date', 'sg_hour'].map(p => ({ kind: 'proc', table_name: p, column_name: '' }))
+          ]
+        };
+      }
+      if (sql.includes('SELECT id, version FROM bus_schema_version')) {
+        return { rows: [{ id: 1, version: 4 }] };
+      }
+      if (sql.includes('CROSS JOIN UNNEST')) {
+        if (shouldThrowUnique) {
+          const err = new Error('duplicate key value violates unique constraint');
+          err.code = '23505';
+          throw err;
+        }
+        return { rows: [{ id: 99 }] };
+      }
+      return { rows: [], rowsAffected: 0 };
+    },
+    async batch() {
+      throw new Error('UNNEST CTE recordPoll must not fall back to multi-statement batch');
+    },
+    close() {}
+  };
+
+  const db = new RemoteBusDatabase({ client: pgClient, pgFastPath: true });
+  t.after(() => db.close());
+  await db.ready();
+
+  const beforePollQueries = executed.length;
+  const ts = Date.parse('2026-09-10T04:00:00Z');
+  const res = await db.recordPoll([
+    bus('PD100A', { route_code: 'A1', lat: 1.295, lng: 103.772, speed: 24, ridership: 30, capacity: 80 }),
+    bus('PD200B', { route_code: 'D1', lat: 1.300, lng: 103.774, speed: 12, ridership: 15, capacity: 80 })
+  ], ts, { dataProvider: 'univus', coverage: 'route-fleet', monitoredStops: [] });
+
+  assert.equal(executed.length - beforePollQueries, 1, 'recordPoll must issue exactly 1 SQL round trip on _pgFastPath');
+  assert.equal(res.batchId, 99);
+  assert.equal(res.recordsCount, 2);
+  const pollCall = executed[beforePollQueries];
+  assert.ok(pollCall.sql.includes('CROSS JOIN UNNEST'));
+  assert.deepEqual(pollCall.args[8], ['A1', 'D1']);
+  assert.deepEqual(pollCall.args[9], ['PD100A', 'PD200B']);
+
+  shouldThrowUnique = true;
+  await assert.rejects(
+    db.recordPoll([bus('PD100A')], ts + 60000),
+    err => err.code === '23505'
+  );
+  assert.equal(db._pgFastPath, true, 'Constraint error must propagate without disabling _pgFastPath');
+});
+
+test('PG fast-path watermark caches, delta merge, 1-row compact history, GROUPING SETS analytics, and meta invalidation work cleanly', async t => {
+  const settingsMap = new Map();
+  const executedSql = [];
+  const baseTs = Date.now() - 3600000;
+  let maxBatchId = 10;
+  let minBatchId = 1;
+  let fleetDeltaRows = [];
+  let compactQueryCalls = 0;
+  let analyticsQueryCalls = 0;
+
+  const pgClient = {
+    async execute(query) {
+      const sql = typeof query === 'string' ? query : query.sql;
+      const args = typeof query === 'string' ? [] : (query.args || []);
+      executedSql.push(sql);
+
+      if (sql.includes('pg_catalog.pg_attribute')) {
+        return {
+          rows: [
+            ...['key', 'value'].map(col => ({ kind: 'col', table_name: 'settings', column_name: col })),
+            ...['id', 'timestamp', 'records_count', 'source_provider', 'data_coverage', 'monitored_stops'].map(col => ({ kind: 'col', table_name: 'poll_batches', column_name: col })),
+            ...['id', 'poll_batch_id', 'timestamp', 'time_iso', 'time_str', 'route_code', 'vehplate',
+              'lat', 'lng', 'speed', 'capacity', 'crowd_level', 'occupancy', 'ridership'].map(col => ({ kind: 'col', table_name: 'snapshots', column_name: col })),
+            ...['id', 'version'].map(col => ({ kind: 'col', table_name: 'bus_schema_version', column_name: col })),
+            ...['sg_time_str', 'sg_time_iso', 'sg_date', 'sg_hour'].map(p => ({ kind: 'proc', table_name: p, column_name: '' }))
+          ]
+        };
+      }
+      if (sql.includes('SELECT id, version FROM bus_schema_version')) {
+        return { rows: [{ id: 1, version: 4 }] };
+      }
+      if (sql.includes('INSERT INTO settings')) {
+        settingsMap.set(args[0], args[1]);
+        return { rows: [], rowsAffected: 1 };
+      }
+      if (sql.includes('DELETE FROM settings WHERE key IN')) {
+        for (const k of args) settingsMap.delete(k);
+        return { rows: [], rowsAffected: args.length };
+      }
+      if (sql.includes('AS latest_poll') && sql.includes('AS settings_json')) {
+        const obj = {};
+        for (const [k, v] of settingsMap.entries()) obj[k] = v;
+        return {
+          rows: [{
+            latest_poll: minBatchId === null ? null : { id: maxBatchId, timestamp: Date.now() - 1000, records_count: 1, source_provider: 'uNivUS', data_coverage: 'configured-routes', monitored_stops: 0 },
+            min_id: minBatchId,
+            max_id: maxBatchId,
+            has_future: false,
+            settings_json: obj
+          }]
+        };
+      }
+      if (sql.includes('AS route_buckets') && sql.includes('AS vehicle_duty')) {
+        compactQueryCalls++;
+        return {
+          rows: [{
+            campus: [[baseTs, 24, 30]],
+            route_buckets: { A1: [[baseTs, 24, 30]] },
+            vehicle_duty: { PD100A: { '2026-09-10': 1 } }
+          }]
+        };
+      }
+      if (sql.includes('GROUP BY GROUPING SETS ((1, route_code), (1))')) {
+        analyticsQueryCalls++;
+        return {
+          rows: [
+            { hour: 9, route_code: 'A1', avg_ridership: 24, avg_occupancy_pct: 30, sample_count: 1, occupancy_sample_count: 1, ridership_sample_count: 1, active_buses: 1, crowd_level: 'low' },
+            { hour: 9, route_code: null, avg_ridership: 24, avg_occupancy_pct: 30, sample_count: 1, occupancy_sample_count: 1, ridership_sample_count: 1, active_buses: 1, crowd_level: 'low' }
+          ]
+        };
+      }
+      if (sql.includes('WHERE s.poll_batch_id > ? AND s.poll_batch_id <= ?')) {
+        return { rows: fleetDeltaRows };
+      }
+      if (sql.includes('DELETE FROM snapshots')) {
+        return { rows: [], rowsAffected: 1 };
+      }
+      if (sql.includes('DELETE FROM poll_batches')) {
+        return { rows: [], rowsAffected: 1 };
+      }
+      return { rows: [], rowsAffected: 0 };
+    },
+    async batch(statements) {
+      return statements.map(stmt => {
+        const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+        const args = typeof stmt === 'string' ? [] : (stmt.args || []);
+        if (sql.includes('INSERT INTO settings')) settingsMap.set(args[0], args[1]);
+        if (sql.includes('DELETE FROM settings WHERE key IN')) {
+          for (const k of args) settingsMap.delete(k);
+        }
+        return { rows: [], rowsAffected: 1 };
+      });
+    },
+    close() {}
+  };
+
+  const now = Date.now();
+  settingsMap.set('available_dates_meta', JSON.stringify({ minBatchId: 1, maxBatchId: 10, dates: ['2026-09-10'] }));
+  settingsMap.set('fleet_latest_meta', JSON.stringify({
+    minBatchId: 1,
+    maxBatchId: 10,
+    records: [{ id: 1, poll_batch_id: 10, timestamp: now - 5000, route_code: 'A1', vehplate: 'PD100A', ridership: 20, capacity: 80, occupancy: 0.25 }]
+  }));
+
+  const db = new RemoteBusDatabase({ client: pgClient, pgFastPath: true });
+  t.after(() => db.close());
+
+  const meta1 = await db.getMetaState(now);
+  assert.deepEqual(await db.getAvailableDates({ metaState: meta1 }), ['2026-09-10']);
+
+  // Fleet delta merge: advance maxBatchId from 10 -> 11 cleanly using delta query (no full scan)
+  maxBatchId = 11;
+  fleetDeltaRows = [
+    { id: 2, poll_batch_id: 11, timestamp: now - 1000, route_code: 'D1', vehplate: 'PD200B', ridership: 40, capacity: 80, occupancy: 0.5, source_provider: 'uNivUS', data_coverage: 'configured-routes', monitored_stops: 0 }
+  ];
+  const meta2 = await db.getMetaState(now + 5000);
+  const fleet = await db.getAllFleetStatus(now + 5000, { metaState: meta2 });
+  assert.equal(fleet.length, 2, 'Delta merge preserves cached plate and incorporates newly seen plate');
+  assert.equal(fleet.find(b => b.vehplate === 'PD100A').status, 'inactive');
+  assert.equal(fleet.find(b => b.vehplate === 'PD200B').status, 'active');
+
+  // 1-row compact history + GROUPING SETS analytics + subsequent watermark cache hit
+  const hist1 = await db.get24HourHistory(now - 86400000, now, { compact: true, metaState: meta2 });
+  assert.equal(compactQueryCalls, 1);
+  assert.equal(hist1.compact, true);
+  assert.deepEqual(hist1.campus, [[baseTs, 24, 30]]);
+
+  const analytics1 = await db.getCommuteOptimizationAnalytics(now - 7 * 86400000, now, { metaState: meta2 });
+  assert.equal(analyticsQueryCalls, 1);
+  assert.equal(analytics1.hourlyData.length, 1);
+  assert.equal(analytics1.hourlyData[0].route_code, 'A1');
+  assert.equal(analytics1.campusHourly.length, 1);
+  assert.equal(analytics1.campusHourly[0].hour, 9);
+
+  // Meta cache hit after persistence
+  db._invalidateCache();
+  const meta3 = await db.getMetaState(now + 10000);
+  const hist2 = await db.get24HourHistory(now - 86400000, now, { compact: true, metaState: meta3 });
+  const analytics2 = await db.getCommuteOptimizationAnalytics(now - 7 * 86400000, now, { metaState: meta3 });
+  assert.equal(compactQueryCalls, 1, 'history_24h_meta watermark hit skips compact query');
+  assert.equal(analyticsQueryCalls, 1, 'analytics_7d_meta watermark hit skips GROUPING SETS query');
+  assert.deepEqual(hist2.campus, hist1.campus);
+  assert.equal(analytics2.campusHourly.length, 1);
+
+  // Prune drops legacy redundant indexes on _pgFastPath and invalidates metadata keys; clearAllSnapshots wipes meta keys
+  await db.pruneRecordsOlderThan(now - 30 * 86400000);
+  assert.ok(executedSql.some(s => s.includes('DROP INDEX IF EXISTS idx_snapshots_route_time')));
+  assert.ok(executedSql.some(s => s.includes('DROP INDEX IF EXISTS idx_snapshots_poll_batch')));
+  assert.equal(settingsMap.has('history_24h_meta'), false);
+  assert.equal(settingsMap.has('analytics_7d_meta'), false);
+
+  settingsMap.set('available_dates_meta', '{"dates":[]}');
+  await db.clearAllSnapshots();
+  assert.equal(settingsMap.has('available_dates_meta'), false, 'clearAllSnapshots clears meta settings keys');
 });

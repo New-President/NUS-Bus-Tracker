@@ -36,6 +36,19 @@ function numberOrNull(value, min, max, integer = false) {
   return Number.isFinite(number) && number >= min && number <= max && (!integer || Number.isInteger(number)) ? number : null;
 }
 
+let _cachedTs = -1;
+let _cachedTimeIso = '';
+let _cachedTimeStr = '';
+
+function formatBusTimestamp(timestamp) {
+  if (timestamp !== _cachedTs) {
+    _cachedTs = timestamp;
+    _cachedTimeIso = new Date(timestamp).toISOString();
+    _cachedTimeStr = new Date(timestamp + 8 * 3600000).toISOString().slice(11, 16);
+  }
+  return { time_iso: _cachedTimeIso, time_str: _cachedTimeStr };
+}
+
 export function normalizeBus(bus, routeCode, timestamp) {
   if (!bus || typeof bus !== 'object' || typeof bus.vehplate !== 'string' || !bus.vehplate.trim() || bus.vehplate.length > 64) {
     throw new ProviderError(`Route ${routeCode}: a vehicle is missing a valid identifier.`);
@@ -48,9 +61,9 @@ export function normalizeBus(bus, routeCode, timestamp) {
   const reportedCrowd = typeof load.crowdLevel === 'string' ? load.crowdLevel.toLowerCase() : '';
   const crowd = occupancy !== null ? (occupancy >= 0.75 ? 'high' : occupancy >= 0.35 ? 'medium' : 'low')
     : ['low', 'medium', 'high'].includes(reportedCrowd) ? reportedCrowd : null;
+  const { time_iso, time_str } = formatBusTimestamp(timestamp);
   return {
-    timestamp, time_iso: new Date(timestamp).toISOString(),
-    time_str: new Date(timestamp + 8 * 3600000).toISOString().slice(11, 16),
+    timestamp, time_iso, time_str,
     route_code: routeCode, vehplate: bus.vehplate.trim(),
     lat: numberOrNull(bus.lat, -90, 90), lng: numberOrNull(bus.lng, -180, 180),
     speed: numberOrNull(bus.speed, 0, 200), capacity, crowd_level: crowd, occupancy, ridership

@@ -62,7 +62,7 @@ export function createPgMemDb() {
         schemaname TEXT, tablename TEXT, indexname TEXT, tablespace TEXT, indexdef TEXT
       );
       INSERT INTO pg_indexes(schemaname, tablename, indexname, indexdef)
-      VALUES ('public', 'snapshots', 'idx_snapshots_poll_batch', 'CREATE INDEX idx_snapshots_poll_batch ON public.snapshots USING btree (poll_batch_id)')
+      VALUES ('public', 'snapshots', 'snapshots_poll_batch_id_vehplate_key', 'CREATE UNIQUE INDEX snapshots_poll_batch_id_vehplate_key ON public.snapshots USING btree (poll_batch_id, vehplate)')
       ON CONFLICT DO NOTHING;
     `);
   } catch {

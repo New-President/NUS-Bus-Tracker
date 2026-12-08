@@ -1,4 +1,4 @@
-import { fetchAllLiveBuses, normalizeBus } from './api_client.js';
+import { fetchAllLiveBuses } from './api_client.js';
 import { ProviderError, requestProviderJson } from './provider_http.js';
 import { ROUTE_CODES } from './routes.js';
 
@@ -228,7 +228,9 @@ export class UnivusClient {
     }
     for (const bus of data.activebus) {
       if (!isObject(bus)) throw new ProviderError(`Route ${routeCode}: invalid uNivUS vehicle record.`, { code: 'invalid_response' });
-      normalizeBus(bus, routeCode, now);
+      if (typeof bus.vehplate !== 'string' || !bus.vehplate.trim() || bus.vehplate.length > 64) {
+        throw new ProviderError(`Route ${routeCode}: a vehicle is missing a valid identifier.`);
+      }
     }
     return data.activebus;
   }

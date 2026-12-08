@@ -20,18 +20,24 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-export async function runPollOnce({ env = process.env } = {}) {
+export async function runPollOnce({ env = process.env, closeDb = false } = {}) {
   const db = getDatabase(env);
   const collector = new BusCollector(db, { env });
-  const result = await collector.pollNow();
-  if (!result.success) {
-    throw new Error(result.error || 'Direct collection from uNivUS API failed.');
+  try {
+    const result = await collector.pollNow();
+    if (!result.success) {
+      throw new Error(result.error || 'Direct collection from uNivUS API failed.');
+    }
+    return {
+      recordsCount: result.recordsCount ?? result.polledCount ?? 0,
+      timestamp: new Date(result.timestamp).toISOString(),
+      source: result.dataProvider || 'univus'
+    };
+  } finally {
+    if (closeDb) {
+      await db.close();
+    }
   }
-  return {
-    recordsCount: result.recordsCount ?? result.polledCount ?? 0,
-    timestamp: new Date(result.timestamp).toISOString(),
-    source: result.dataProvider || 'univus'
-  };
 }
 
 export function startPoller({ env = process.env, intervalMs = INTERVAL_MS } = {}) {
@@ -76,7 +82,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const isOnce = process.argv.includes('--once');
   if (isOnce) {
     try {
-      const result = await runPollOnce();
+      const result = await runPollOnce({ closeDb: true });
       console.log(JSON.stringify(result));
     } catch (error) {
       console.error(error.message || 'Poll failed.');

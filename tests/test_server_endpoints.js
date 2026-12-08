@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import test from 'node:test';
 import './no_provider_network.js';
 
@@ -85,7 +86,7 @@ async function fixture(t, env = {}, observations = []) {
       req.end(payload);
     });
   };
-  return { db, collector, tokenProvider, univusClient, request, calls: () => calls, guestCalls: () => guestCalls };
+  return { db, collector, tokenProvider, univusClient, request, port, calls: () => calls, guestCalls: () => guestCalls };
 }
 
 test('public dashboard reads remain empty until actual observations arrive and never poll', async t => {
@@ -394,4 +395,228 @@ test('GET /api/history/vehicle-snapshots returns recent snapshots for vehicle', 
   assert.equal(res.json.count, 1);
   assert.equal(res.json.snapshots[0].vehplate, 'PC7777A');
   assert.equal(res.json.snapshots[0].ridership, 20);
+});
+
+test('GET /api/bootstrap and /api/history/24h compact & plate modes preserve queryRange and return expected shapes', async t => {
+  const { request, db } = await fixture(t);
+  const now = Date.now();
+  const baseTs = Math.floor(now / 60000) * 60000 - 30 * 60000;
+  for (let i = 0; i < 20; i++) {
+    const ts = baseTs + i * 60000;
+    await db.recordPoll([
+      normalizeBus({ vehplate: 'PC1001A', lat: 1.295, lng: 103.772, loadInfo: { ridership: 20 + i, capacity: 80 } }, 'A1', ts),
+      normalizeBus({ vehplate: 'PC1002B', lat: 1.300, lng: 103.774, loadInfo: { ridership: 35 + i, capacity: 80 } }, 'D1', ts)
+    ], ts);
+  }
+
+  const boot = await request('/api/bootstrap');
+  assert.equal(boot.status, 200);
+  assert.ok(boot.json.status);
+  assert.ok(boot.json.live);
+  assert.ok(boot.json.history);
+  assert.ok(boot.json.analytics);
+  assert.equal(boot.json.history.compact, true);
+  assert.ok(Array.isArray(boot.json.history.campus));
+  assert.ok(boot.json.history.routeBuckets.A1.length >= 20);
+  assert.ok(boot.json.history.vehicleDutyByDate.PC1001A);
+  assert.ok(typeof boot.json.history.queryRange.effectiveEnd === 'number');
+  assert.ok(boot.json.history.queryRange.startIso);
+  assert.ok(boot.json.history.queryRange.endIso);
+
+  const compactRes = await request('/api/history/24h?mode=rolling&compact=1');
+  assert.equal(compactRes.status, 200);
+  assert.equal(compactRes.json.compact, true);
+  assert.ok(Array.isArray(compactRes.json.routeBuckets.D1));
+  assert.ok(typeof compactRes.json.queryRange.effectiveEnd === 'number');
+
+  const plateRes = await request('/api/history/24h?mode=rolling&plate=PC1001A');
+  assert.equal(plateRes.status, 200);
+  assert.equal(plateRes.json.plate, 'PC1001A');
+  assert.ok(Array.isArray(plateRes.json.vehicleData));
+  assert.ok(plateRes.json.vehicleData.length >= 20);
+  assert.ok(plateRes.json.vehicleData.every(r => r.vehplate === 'PC1001A'));
+
+  const badPlate = await request('/api/history/24h?mode=rolling&plate=%20%20');
+  assert.equal(badPlate.status, 400);
+});
+
+test('HTTP compression (br/gzip), ETag 304, and minified static assets work end-to-end', async t => {
+  const { port, db } = await fixture(t);
+  const now = Date.now();
+  const baseTs = Math.floor(now / 60000) * 60000 - 35 * 60000;
+  for (let i = 0; i < 30; i++) {
+    const ts = baseTs + i * 60000;
+    await db.recordPoll([
+      normalizeBus({ vehplate: `PD${100 + (i % 5)}K`, lat: 1.295, lng: 103.772, loadInfo: { ridership: 24, capacity: 80 } }, i % 2 === 0 ? 'A1' : 'A2', ts)
+    ], ts);
+  }
+
+  const rawGet = (pathname, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: pathname, method: 'GET', headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const brRes = await rawGet('/api/bootstrap', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(brRes.status, 200);
+  assert.equal(brRes.headers['content-encoding'], 'br');
+  assert.ok(brRes.headers.etag);
+  const brJson = JSON.parse(zlib.brotliDecompressSync(brRes.body).toString('utf8'));
+  assert.equal(brJson.history.compact, true);
+
+  const gzRes = await rawGet('/api/bootstrap', { 'Accept-Encoding': 'gzip' });
+  assert.equal(gzRes.status, 200);
+  assert.equal(gzRes.headers['content-encoding'], 'gzip');
+  assert.equal(gzRes.headers.etag, brRes.headers.etag);
+  const gzJson = JSON.parse(zlib.gunzipSync(gzRes.body).toString('utf8'));
+  assert.equal(gzJson.history.compact, true);
+
+  const notMod = await rawGet('/api/bootstrap', { 'Accept-Encoding': 'br', 'If-None-Match': brRes.headers.etag });
+  assert.equal(notMod.status, 304);
+  assert.equal(notMod.body.length, 0);
+
+  const notModList = await rawGet('/api/bootstrap', { 'If-None-Match': `W/"stale", ${brRes.headers.etag}` });
+  assert.equal(notModList.status, 304);
+
+  const gzPreferred = await rawGet('/api/bootstrap', { 'Accept-Encoding': 'br;q=0, gzip;q=1' });
+  assert.equal(gzPreferred.status, 200);
+  assert.equal(gzPreferred.headers['content-encoding'], 'gzip');
+
+  const noCompress = await rawGet('/api/bootstrap', { 'Accept-Encoding': 'br;q=0, gzip;q=0' });
+  assert.equal(noCompress.status, 200);
+  assert.equal(noCompress.headers['content-encoding'], undefined);
+
+  for (const assetPath of ['/styles.min.css', '/app.min.js']) {
+    const res = await rawGet(assetPath, { 'Accept-Encoding': 'br, gzip' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['cache-control'], 'public, max-age=0, must-revalidate');
+    assert.ok(res.headers.etag);
+    const notModAsset = await rawGet(assetPath, { 'If-None-Match': res.headers.etag });
+    assert.equal(notModAsset.status, 304);
+  }
+});
+
+test('in-flight cache invalidation and shared analytics cache prevent stale post-mutation joins', async t => {
+  const freshBus = normalizeBus({ vehplate: 'PD9999X', lat: 1.296, lng: 103.773, loadInfo: { ridership: 44, capacity: 80 } }, 'A1', Date.now());
+  const { request, db } = await fixture(t, {}, [freshBus]);
+
+  let analyticsCalls = 0;
+  const origAnalytics = db.getHourlyAnalytics.bind(db);
+  db.getHourlyAnalytics = async (...args) => {
+    analyticsCalls++;
+    return origAnalytics(...args);
+  };
+
+  const bootRes = await request('/api/bootstrap');
+  assert.equal(bootRes.status, 200);
+  const optRes = await request('/api/analytics/optimize');
+  assert.equal(optRes.status, 200);
+  assert.equal(analyticsCalls, 1, 'Analytics endpoint should reuse shared 7d cache populated by bootstrap');
+
+  const origLive = db.getLatestLiveBuses.bind(db);
+  let unblockFirst;
+  let firstStarted;
+  const firstStartedPromise = new Promise(r => { firstStarted = r; });
+  let interceptFirst = true;
+  db.getLatestLiveBuses = async ts => {
+    if (interceptFirst) {
+      interceptFirst = false;
+      const before = await origLive(ts);
+      firstStarted();
+      await new Promise(r => { unblockFirst = r; });
+      return before;
+    }
+    return origLive(ts);
+  };
+
+  const staleReqPromise = request('/api/live');
+  await firstStartedPromise;
+
+  const pollRes = await request('/api/poll-now', { method: 'POST' });
+  assert.equal(pollRes.status, 200);
+
+  const postPollLive = await request('/api/live');
+  assert.equal(postPollLive.status, 200);
+  assert.ok(postPollLive.json.buses.some(b => b.vehplate === 'PD9999X'), 'Post-mutation request must not join pre-mutation in-flight promise');
+
+  unblockFirst();
+  const staleRes = await staleReqPromise;
+  assert.equal(staleRes.json.buses.length, 0);
+});
+
+test('compact=2 bootstrap and 24h history run-encode buckets, deduplicate metadata, omit live.buses, and match compact=1', async t => {
+  const now = Date.now();
+  const b1 = normalizeBus({ vehplate: 'PD701A', lat: 1.295, lng: 103.772, speed: 20, loadInfo: { ridership: 35, capacity: 70 } }, 'A1', now - 10 * 60000);
+  const b2 = normalizeBus({ vehplate: 'PD702B', lat: 1.299, lng: 103.775, speed: 15, loadInfo: { ridership: 56, capacity: 80 } }, 'D1', now - 5 * 60000);
+  const b3 = normalizeBus({ vehplate: 'PD701A', lat: 1.296, lng: 103.773, speed: 18, loadInfo: { ridership: 42, capacity: 70 } }, 'A1', now - 60000);
+
+  const { request, db } = await fixture(t, {}, [b3, b2]);
+  await db.recordPoll([b1], now - 10 * 60000);
+  await db.recordPoll([b2, b3], now - 60000);
+
+  const [boot1, boot2, hist1, hist2] = await Promise.all([
+    request('/api/bootstrap'),
+    request('/api/bootstrap?compact=2'),
+    request('/api/history/24h?mode=rolling&compact=1'),
+    request('/api/history/24h?mode=rolling&compact=2')
+  ]);
+
+  assert.equal(boot1.status, 200);
+  assert.equal(boot2.status, 200);
+  assert.equal(hist1.status, 200);
+  assert.equal(hist2.status, 200);
+
+  assert.equal(boot1.json.history.compact, true);
+  assert.equal(boot2.json.history.compact, 2);
+  assert.equal(hist2.json.compact, 2);
+
+  // Deduplication and omitted fields in compact=2 bootstrap
+  assert.equal(boot2.json.live.buses, undefined, 'compact=2 bootstrap omits live.buses (derived client-side)');
+  assert.equal(boot2.json.live.routes, undefined, 'compact=2 bootstrap omits live.routes');
+  assert.equal(boot2.json.history.routes, undefined, 'compact=2 bootstrap omits history.routes');
+  assert.equal(boot2.json.history.availableDates, undefined, 'compact=2 bootstrap omits history.availableDates');
+  assert.ok(boot2.json.status.routes, 'routes remain in status payload');
+  assert.ok(Array.isArray(boot2.json.status.availableDates), 'availableDates remain in status payload');
+  assert.ok(boot2.json.live.allFleet.length >= 2);
+  for (const f of boot2.json.live.allFleet) {
+    assert.equal(f.id, undefined, 'Strips internal DB id from allFleet');
+    assert.equal(f.poll_batch_id, undefined, 'Strips internal DB poll_batch_id');
+    assert.equal(f.time_iso, undefined, 'Strips redundant time_iso');
+    assert.equal(f.time_str, undefined, 'Strips redundant time_str');
+    assert.equal(f.last_seen_at, undefined, 'Strips redundant last_seen_at');
+  }
+
+  // Decode compact=2 runs back to [ts, avg_r, avg_o] and verify exact parity with compact=1
+  const decodeRuns = (runs, baseTs) => {
+    const out = [];
+    for (const run of runs || []) {
+      const t0 = baseTs + run[0] * 60000;
+      const rArr = run[1] || [];
+      const oArr = run[2] || [];
+      for (let i = 0; i < rArr.length; i++) {
+        out.push([
+          t0 + i * 60000,
+          rArr[i] === null ? null : rArr[i] / 10,
+          oArr[i] === null ? null : oArr[i] / 10
+        ]);
+      }
+    }
+    return out;
+  };
+
+  assert.deepEqual(decodeRuns(hist2.json.campus, hist2.json.baseTs), hist1.json.campus);
+  assert.deepEqual(decodeRuns(boot2.json.history.campus, boot2.json.history.baseTs), boot1.json.history.campus);
+  for (const code of Object.keys(hist1.json.routeBuckets)) {
+    assert.deepEqual(
+      decodeRuns(hist2.json.routeBuckets[code], hist2.json.baseTs),
+      hist1.json.routeBuckets[code],
+      `compact=2 routeBuckets[${code}] must decode identically to compact=1`
+    );
+  }
+  assert.ok(boot2.data.length < boot1.data.length, `compact=2 (${boot2.data.length}B) should be smaller than compact=1 (${boot1.data.length}B)`);
 });
